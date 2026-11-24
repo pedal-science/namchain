@@ -377,6 +377,37 @@ struct PlanNode
 /// Render path: no allocation, no lock.
 void substitute_dry(PlanNode& node, int frames) noexcept;
 
+/// One node's captured output slice and wall-clock timing for a single rendered period.
+struct NodeTap
+{
+  uint32_t chain_index = 0;
+  uint32_t node_index = 0;
+  uint32_t frames = 0;
+  uint32_t samples_offset = 0; ///< Offset in floats inside TapSink::sample_base.
+  uint64_t start_ns = 0;
+  uint64_t end_ns = 0;
+};
+
+/// Caller-owned preallocated scratchpad for capturing every node's output during RenderPlan::execute.
+/// Zero allocations, zero locks; when null, RenderPlan::execute pays only a single pointer check.
+struct TapSink
+{
+  float* sample_base = nullptr;
+  std::size_t sample_capacity = 0;
+  std::size_t sample_used = 0;
+  NodeTap* entries = nullptr;
+  uint32_t entry_capacity = 0;
+  uint32_t entry_count = 0;
+  uint32_t chain_index = 0;
+  uint64_t (*now_ns)() noexcept = nullptr;
+
+  void reset() noexcept
+  {
+    sample_used = 0;
+    entry_count = 0;
+  }
+};
+
 /// \brief An immutable, fully allocated render plan.
 ///
 /// Published to the audio thread by swapping an index (§3.2); the audio thread only ever
@@ -409,7 +440,7 @@ public:
   RenderPlan& operator=(const RenderPlan&) = delete;
 
   /// Render one block. \p input and \p output are mono and \p frames long. RT-safe.
-  void execute(const float* input, float* output, int frames) noexcept;
+  void execute(const float* input, float* output, int frames, TapSink* taps = nullptr) noexcept;
 
   /// \brief Resolve a node id and a param name to what \ref set_param takes.
   ///

@@ -67,6 +67,11 @@ public:
   int remaining() const noexcept { return remaining_; }
   /// The fade length currently in force, in frames; 0 before the first `start`.
   int length() const noexcept { return length_; }
+  /// Fractional progress through the active fade in [0, 1]; 1 when inactive or zero-length.
+  float progress() const noexcept
+  {
+    return length_ > 0 ? static_cast<float>(position_) / static_cast<float>(length_) : 1.0f;
+  }
   /// The correlation in force: what `start` was given, or what the first block measured.
   double correlation() const noexcept { return rho_; }
   int max_frames() const noexcept { return max_frames_; }

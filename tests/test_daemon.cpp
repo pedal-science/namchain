@@ -5116,6 +5116,97 @@ TEST_CASE("a warmed rig renders beside the audible one, and a switch makes it au
   CHECK(warm_entry(empty["status"]).is_null());
 }
 
+TEST_CASE("engine.record with tap_nodes, trace, mark, and switch_window_ram captures a warm switch")
+{
+  TempDir dir;
+  const auto root = dir.path / "rigs";
+  write_file(root / "half.json", kGainHalfRig);
+  write_file(root / "quarter.json", kGainQuarterRig);
+
+  Config config = warm_config(dir, BackendKind::Null);
+  config.rig = (root / "half.json").string();
+  config.record_dir = (dir.path / "recordings").string();
+
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const nlohmann::json& s) { return s["blocks"].get<uint64_t>() > 4; }));
+
+  const auto warmed = request(daemon, R"({"method":"rig.warm","rig":"quarter.json"})");
+  REQUIRE(warmed["ok"] == true);
+  REQUIRE(wait_status(daemon, [](const nlohmann::json& s) {
+    const nlohmann::json entry = warm_entry(s);
+    return !entry.is_null() && entry["state"] == "warm" && entry["blocks"].get<uint64_t>() > 0;
+  }));
+
+  const auto started = request(
+    daemon,
+    R"({"method":"engine.record","action":"start","name":"take01","tap_nodes":true,"trace":true,"switch_window_ram":true,"switch_window_pre_s":0.05,"switch_window_post_s":0.05})");
+  REQUIRE_MESSAGE(started["ok"] == true, started.dump());
+  CHECK(started["record"]["tap_nodes"] == true);
+  CHECK(started["record"]["trace"] == true);
+  CHECK(started["record"]["switch_window_ram"] == true);
+
+  const auto marked = request(
+    daemon, R"({"method":"engine.record","action":"mark","label":"slate_head","trigger_ns":12345})");
+  REQUIRE_MESSAGE(marked["ok"] == true, marked.dump());
+  CHECK(marked["label"] == "slate_head");
+  CHECK(marked["queued"] == true);
+
+  // Let pre-window periods accumulate before switching.
+  const uint64_t blocks_before = request(daemon, R"({"method":"engine.status"})")["status"]["blocks"].get<uint64_t>();
+  REQUIRE(wait_status(daemon, [blocks_before](const nlohmann::json& s) {
+    return s["blocks"].get<uint64_t>() >= blocks_before + 60;
+  }));
+
+  const auto switched = request(
+    daemon,
+    R"({"method":"rig.switch","rig":"quarter.json","trigger_ns":67890,"trigger_source":"footswitch"})");
+  REQUIRE_MESSAGE(switched["ok"] == true, switched.dump());
+  CHECK(switched["switched"] == "warm");
+
+  // Let post-window periods flush through the recorder writer before stopping.
+  const uint64_t blocks_after = request(daemon, R"({"method":"engine.status"})")["status"]["blocks"].get<uint64_t>();
+  REQUIRE(wait_status(daemon, [blocks_after](const nlohmann::json& s) {
+    return s["blocks"].get<uint64_t>() >= blocks_after + 60;
+  }));
+
+  const auto stopped = request(daemon, R"({"method":"engine.record","action":"stop"})");
+  REQUIRE_MESSAGE(stopped["ok"] == true, stopped.dump());
+  CHECK(stopped["record"]["active"] == false);
+  CHECK(stopped["record"]["switches_captured"].get<uint64_t>() == 1);
+  CHECK(stopped["record"]["trace_events"].get<uint64_t>() >= 5);
+  CHECK(stopped["record"]["trace_overflows"].get<uint64_t>() == 0);
+
+  const auto rec_dir = dir.path / "recordings" / "take01";
+  CHECK(std::filesystem::exists(rec_dir / "capture.wav"));
+  CHECK(std::filesystem::exists(rec_dir / "playback.wav"));
+  CHECK(std::filesystem::exists(rec_dir / "periods.tsv"));
+  CHECK(std::filesystem::exists(rec_dir / "blocks" / "c0_n0.wav"));
+  CHECK(std::filesystem::exists(rec_dir / "blocks" / "c0_n1.wav"));
+
+  const auto switch_dir = rec_dir / "switch_001";
+  CHECK(std::filesystem::exists(switch_dir / "capture.wav"));
+  CHECK(std::filesystem::exists(switch_dir / "playback.wav"));
+  CHECK(std::filesystem::exists(switch_dir / "outgoing.wav"));
+  CHECK(std::filesystem::exists(switch_dir / "incoming.wav"));
+  CHECK(std::filesystem::exists(switch_dir / "periods.tsv"));
+
+  std::ifstream meta_in(rec_dir / "meta.json");
+  const auto meta = nlohmann::json::parse(meta_in);
+  CHECK(meta["plan_nodes"].is_array());
+  CHECK(meta["plan_nodes"].size() >= 3);
+
+  std::ifstream trace_in(rec_dir / "trace.jsonl");
+  std::string trace_text((std::istreambuf_iterator<char>(trace_in)), std::istreambuf_iterator<char>());
+  CHECK(trace_text.find("\"kind\":\"slate_mark\"") != std::string::npos);
+  CHECK(trace_text.find("\"kind\":\"trigger_rx\"") != std::string::npos);
+  CHECK(trace_text.find("\"kind\":\"warm_release_req\"") != std::string::npos);
+  CHECK(trace_text.find("\"kind\":\"warm_released\"") != std::string::npos);
+  CHECK(trace_text.find("\"kind\":\"warm_claimed\"") != std::string::npos);
+  CHECK(trace_text.find("\"kind\":\"fade_complete\"") != std::string::npos);
+}
+
 TEST_CASE("a switch to a rig that is not warm is a cold load, not a refusal")
 {
   TempDir dir;

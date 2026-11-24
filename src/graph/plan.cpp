@@ -957,7 +957,7 @@ std::size_t RenderPlan::failed_node_count() const noexcept
   return count;
 }
 
-void RenderPlan::execute(const float* input, float* output, int frames) noexcept
+void RenderPlan::execute(const float* input, float* output, int frames, TapSink* taps) noexcept
 {
   // Contract: frames <= max_quantum(), which is what every node was created for.
   //
@@ -971,6 +971,7 @@ void RenderPlan::execute(const float* input, float* output, int frames) noexcept
       node.type->set_block_input(node.state, input);
   }
 
+  const bool collect_taps = taps != nullptr && !warming_ && frames > 0;
   for (std::size_t i = 0; i < nodes_.size(); ++i)
   {
     PlanNode& node = nodes_[i];
@@ -989,6 +990,7 @@ void RenderPlan::execute(const float* input, float* output, int frames) noexcept
       continue;
     }
 
+    const uint64_t tap_t0 = (collect_taps && taps->now_ns != nullptr) ? taps->now_ns() : 0;
     node.type->process(node.state, node.inputs.data(), node.outputs.data(), frames);
 
     // The guard is on for every node, not only third-party ones: one compare per sample against
@@ -1007,6 +1009,23 @@ void RenderPlan::execute(const float* input, float* output, int frames) noexcept
       fade_bypass(node, frames);
     else if (node.bypass)
       substitute_dry(node, frames);
+
+    if (collect_taps && !node.outputs.empty() && node.outputs[0] != nullptr)
+    {
+      const uint64_t tap_t1 = taps->now_ns != nullptr ? taps->now_ns() : 0;
+      const std::size_t count = static_cast<std::size_t>(frames);
+      if (taps->entry_count < taps->entry_capacity && taps->sample_used + count <= taps->sample_capacity)
+      {
+        std::memcpy(taps->sample_base + taps->sample_used, node.outputs[0], count * sizeof(float));
+        taps->entries[taps->entry_count++] = NodeTap{taps->chain_index,
+                                                     static_cast<uint32_t>(i),
+                                                     static_cast<uint32_t>(frames),
+                                                     static_cast<uint32_t>(taps->sample_used),
+                                                     tap_t0,
+                                                     tap_t1};
+        taps->sample_used += count;
+      }
+    }
 
     // Last, so the probe measures what the next node in the chain will read rather than what this
     // one computed on the way there.

@@ -155,6 +155,30 @@ bool valid_recording_name(const std::string& name)
   return true;
 }
 
+bool parse_stream_target(const std::string& spec, std::string& host, uint16_t& port)
+{
+  const std::size_t colon = spec.rfind(':');
+  if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size())
+    return false;
+  std::string h = spec.substr(0, colon);
+  if (h.size() >= 2 && h.front() == '[' && h.back() == ']')
+    h = h.substr(1, h.size() - 2);
+  if (h.empty())
+    return false;
+  const std::string p = spec.substr(colon + 1);
+  for (char c : p)
+  {
+    if (c < '0' || c > '9')
+      return false;
+  }
+  const unsigned long val = std::strtoul(p.c_str(), nullptr, 10);
+  if (val == 0 || val > 65535)
+    return false;
+  host = std::move(h);
+  port = static_cast<uint16_t>(val);
+  return true;
+}
+
 std::string utc_now_iso8601()
 {
   const std::time_t now = std::time(nullptr);
@@ -4461,6 +4485,15 @@ bool Daemon::open_device(std::string& error)
   playback_buffer_.assign(static_cast<std::size_t>(config_.period_size) * info.playback_bytes_per_frame, 0);
   bus_.assign(static_cast<std::size_t>(config_.period_size) * info.playback_channels, 0.0f);
   switch_outgoing_bus_.assign(static_cast<std::size_t>(config_.period_size) * info.playback_channels, 0.0f);
+  constexpr std::size_t kMaxTapNodes = 32;
+  tap_samples_.assign(kMaxTapNodes * static_cast<std::size_t>(config_.period_size), 0.0f);
+  tap_entries_.assign(kMaxTapNodes, graph::NodeTap{});
+  tap_sink_.sample_base = tap_samples_.data();
+  tap_sink_.sample_capacity = tap_samples_.size();
+  tap_sink_.entries = tap_entries_.data();
+  tap_sink_.entry_capacity = static_cast<uint32_t>(tap_entries_.size());
+  tap_sink_.now_ns = &monotonic_raw_ns;
+  tap_sink_.reset();
   // The document the device will render belongs to this thread from here. A switch is the only thing
   // that ever moves it, and it moves by release and claim like every other handover.
   if (!claim_document(docs_[active_doc_.load(std::memory_order_relaxed)].owner, DocOwner::Device))
@@ -4621,9 +4654,57 @@ void Daemon::account_period()
     events.inserted = static_cast<uint32_t>(queue.floor_insertions - last_queue_.floor_insertions);
     events.bursts = static_cast<uint32_t>(queue.capture_bursts - last_queue_.capture_bursts);
     events.xruns = static_cast<uint32_t>(device_->driver_xruns() - last_xruns_);
-    recorder->push(capture_buffer_.data(), static_cast<std::size_t>(info.period_size) * info.capture_bytes_per_frame,
-                   playback_buffer_.data(),
-                   static_cast<std::size_t>(info.period_size) * info.playback_bytes_per_frame, events);
+
+    RecorderPeriodMeta meta;
+    meta.t_capture_read_ns = period_t_capture_ns_;
+    meta.t_render_start_ns = period_t_render_start_ns_;
+    meta.t_render_end_ns = period_t_render_end_ns_;
+    meta.t_playback_write_ns = period_t_playback_write_ns_;
+    const int audible = active_doc_.load(std::memory_order_relaxed);
+    meta.active_doc = audible >= 0 ? static_cast<uint32_t>(audible) : 0u;
+    meta.generation = static_cast<uint32_t>(docs_[meta.active_doc].audible_generation.load(std::memory_order_relaxed));
+    long long cap_q = 0;
+    long long play_q = 0;
+    if (recorder->options().trace && device_->ring_occupancy(cap_q, play_q) && play_q >= 0)
+      meta.output_queue_frames = static_cast<uint32_t>(play_q);
+    else
+      meta.output_queue_frames = static_cast<uint32_t>(prefill_frames_.load(std::memory_order_relaxed));
+    meta.flags = (period_switch_fading_ ? kPeriodFlagSwitchFading : 0u) |
+                 (period_warm_hold_ ? kPeriodFlagWarmHold : 0u);
+    meta.fade_alpha_start = period_fade_alpha_start_;
+    meta.fade_alpha_end = period_fade_alpha_end_;
+
+    const bool want_taps = recorder_taps_enabled_.load(std::memory_order_relaxed);
+    const bool want_bus = period_switch_fading_ && (want_taps || recorder->options().switch_window_ram);
+    if (want_taps || want_bus)
+    {
+      RecorderTapData taps;
+      if (want_taps)
+      {
+        taps.entries = tap_sink_.entries;
+        taps.entry_count = tap_sink_.entry_count;
+        taps.samples = tap_sink_.sample_base;
+        taps.sample_count = tap_sink_.sample_used;
+      }
+      if (want_bus)
+      {
+        taps.outgoing_bus = switch_outgoing_bus_.data();
+        taps.incoming_bus = docs_[meta.active_doc].bus.data();
+      }
+      recorder->push_extended(capture_buffer_.data(),
+                              static_cast<std::size_t>(info.period_size) * info.capture_bytes_per_frame,
+                              playback_buffer_.data(),
+                              static_cast<std::size_t>(info.period_size) * info.playback_bytes_per_frame, events, meta,
+                              &taps);
+    }
+    else
+    {
+      recorder->push_extended(capture_buffer_.data(),
+                              static_cast<std::size_t>(info.period_size) * info.capture_bytes_per_frame,
+                              playback_buffer_.data(),
+                              static_cast<std::size_t>(info.period_size) * info.playback_bytes_per_frame, events, meta,
+                              nullptr);
+    }
   }
   recorder_busy_.store(false);
   last_queue_ = queue;
@@ -4821,8 +4902,10 @@ void Daemon::end_recording()
 {
   if (recorder_ == nullptr || recorder_live_.load() == nullptr)
     return;
+  recorder_taps_enabled_.store(false, std::memory_order_release);
+  recorder_trace_enabled_.store(false, std::memory_order_release);
   recorder_live_.store(nullptr);
-  while (recorder_busy_.load())
+  while (recorder_busy_.load() || recorder_warm_busy_.load())
     std::this_thread::yield();
   // Stopped but kept: `engine.record` and `engine.status` still describe the last recording until the
   // next one starts.
@@ -5351,6 +5434,16 @@ void Daemon::render_loop()
 
     // The block's clock starts once its input is in hand: waiting for the device is not render time.
     const auto block_start = std::chrono::steady_clock::now();
+    const bool recording_now = recorder_live_.load(std::memory_order_relaxed) != nullptr;
+    period_t_capture_ns_ = recording_now ? monotonic_raw_ns() : 0;
+    period_t_render_start_ns_ = 0;
+    period_t_render_end_ns_ = 0;
+    period_t_playback_write_ns_ = 0;
+    period_switch_fading_ = false;
+    period_warm_hold_ = false;
+    period_fade_alpha_start_ = 0.0f;
+    period_fade_alpha_end_ = 0.0f;
+    tap_sink_.reset();
 
     {
       // The render path proper: everything here was bound before publication, so it must not touch
@@ -5428,6 +5521,8 @@ void Daemon::render_loop()
 
       // 2. The plans, on the pool: one participant per core, each taking every `participants`-th
       //    chain. With `render_threads` at 1 this is the same call it has always been, made inline.
+      if (recording_now)
+        period_t_render_start_ns_ = monotonic_raw_ns();
       render_pool_.run(this, &Daemon::run_chains_entry, frames);
 
       // 3. Everything that must keep one owner, in the order it has always run: the crossfade mixes,
@@ -5444,6 +5539,8 @@ void Daemon::render_loop()
       // 4. What the device is being handed: the audible document's bus, or the crossfade between two
       //    of them while a switch runs. This is also where a switch that has faded out is closed.
       switch_mix(frames);
+      if (recording_now)
+        period_t_render_end_ns_ = monotonic_raw_ns();
 
       // 4b. The catch-up's input history (P8): one decoded copy of this block's capture into a ring,
       //     and nothing at all when no two-step publish is in flight. The position matters, and it is
@@ -5515,6 +5612,8 @@ void Daemon::render_loop()
       fail_device(error);
       continue;
     }
+    if (recording_now)
+      period_t_playback_write_ns_ = monotonic_raw_ns();
     account_render_time(std::chrono::steady_clock::now() - block_start, info);
     account_period();
 
@@ -5611,6 +5710,8 @@ void Daemon::run_document_chains(DocRuntime& doc, unsigned participant, unsigned
   // Every `participants`-th chain. Nothing here may touch another participant's chain, and nothing
   // here may touch the transition bookkeeping: `current` and `next` are read, never written, and the
   // coordinator does not move them until every participant has finished this block.
+  const bool collect_taps =
+    (participants == 1) && (&doc == &active_document()) && recorder_taps_enabled_.load(std::memory_order_relaxed);
   for (int c = static_cast<int>(participant); c < doc.chain_count.load(std::memory_order_relaxed);
        c += static_cast<int>(participants))
   {
@@ -5618,16 +5719,20 @@ void Daemon::run_document_chains(DocRuntime& doc, unsigned participant, unsigned
     if (chain.current == nullptr)
       continue;
 
+    if (collect_taps)
+      tap_sink_.chain_index = static_cast<uint32_t>(c);
     if (chain.next != nullptr)
     {
       // Dual-render: both plans run on the same input, in the order they always have (the outgoing
       // one first), and their chain outputs are equal-power crossfaded later on the coordinator.
       chain.current->plan->execute(chain.in.data(), chain.old.data(), frames);
-      chain.next->plan->execute(chain.in.data(), chain.incoming.data(), frames);
+      chain.next->plan->execute(chain.in.data(), chain.incoming.data(), frames,
+                                collect_taps ? &tap_sink_ : nullptr);
     }
     else
     {
-      chain.current->plan->execute(chain.in.data(), chain.out.data(), frames);
+      chain.current->plan->execute(chain.in.data(), chain.out.data(), frames,
+                                   collect_taps ? &tap_sink_ : nullptr);
     }
   }
 }
@@ -5805,6 +5910,14 @@ void Daemon::switch_begin() noexcept
     take_request_.store(target, std::memory_order_release);
     warm_release_.store(static_cast<unsigned>(target + 1), std::memory_order_release);
     wake_warm_thread();
+    if (recorder_trace_enabled_.load(std::memory_order_relaxed))
+    {
+      recorder_busy_.store(true);
+      if (Recorder* r = recorder_live_.load(std::memory_order_acquire))
+        r->push_trace_render(make_trace_event("warm_release_req", "render", monotonic_raw_ns(),
+                                              blocks_.load(std::memory_order_relaxed), nullptr, target));
+      recorder_busy_.store(false);
+    }
     return;
   }
 
@@ -5860,6 +5973,15 @@ void Daemon::switch_begin() noexcept
     switches_.fetch_add(1, std::memory_order_relaxed);
     switch_last_doc_.store(switch_incoming_, std::memory_order_relaxed);
     switch_phase_ = SwitchPhase::Fading;
+    if (recorder_trace_enabled_.load(std::memory_order_relaxed))
+    {
+      recorder_busy_.store(true);
+      if (Recorder* r = recorder_live_.load(std::memory_order_acquire))
+        r->push_trace_render(make_trace_event("warm_claimed", "render", monotonic_raw_ns(),
+                                              blocks_.load(std::memory_order_relaxed), nullptr, switch_incoming_,
+                                              fade));
+      recorder_busy_.store(false);
+    }
     return;
   }
 }
@@ -5879,6 +6001,7 @@ void Daemon::switch_mix(int frames) noexcept
   // last block, or the block already in hand when it has published nothing. A hold is a plateau on
   // the side that is fading *out*, never a stall on the audible one, and it is counted.
   DocRuntime& outgoing = docs_[switch_outgoing_];
+  bool warm_hold = false;
   if (outgoing.bus_pool.configured())
   {
     uint32_t index = 0;
@@ -5892,11 +6015,17 @@ void Daemon::switch_mix(int frames) noexcept
       fresh = true;
     }
     if (!fresh)
+    {
       outgoing.holds.fetch_add(1, std::memory_order_relaxed);
+      warm_hold = true;
+    }
   }
 
   const unsigned channels = active_playback_channels_.load(std::memory_order_relaxed);
   const std::size_t plane = static_cast<std::size_t>(frames);
+  period_switch_fading_ = true;
+  period_warm_hold_ = warm_hold;
+  period_fade_alpha_start_ = switch_fades_[0].fade.progress();
   for (unsigned c = 0; c < channels && c < kMaxLevelChannels; ++c)
   {
     const float* from = switch_outgoing_bus_.data() + static_cast<std::size_t>(c) * plane;
@@ -5904,6 +6033,7 @@ void Daemon::switch_mix(int frames) noexcept
     float* out = bus_.data() + static_cast<std::size_t>(c) * plane;
     switch_fades_[c].fade.mix(from, to, out, frames);
   }
+  period_fade_alpha_end_ = switch_fades_[0].fade.progress();
 
   if (!switch_fades_[0].fade.active())
   {
@@ -5912,8 +6042,17 @@ void Daemon::switch_mix(int frames) noexcept
     outgoing.publish_wanted.store(false, std::memory_order_release);
     // On the document the switch landed in: that is the one a client asked about, and the one whose
     // entry in `engine.status` reports how long the handover took.
-    docs_[audible].handover_blocks.store(blocks_.load(std::memory_order_relaxed) - switch_started_block_,
-                                         std::memory_order_relaxed);
+    const uint64_t hb = blocks_.load(std::memory_order_relaxed) - switch_started_block_;
+    docs_[audible].handover_blocks.store(hb, std::memory_order_relaxed);
+    if (recorder_trace_enabled_.load(std::memory_order_relaxed))
+    {
+      recorder_busy_.store(true);
+      if (Recorder* r = recorder_live_.load(std::memory_order_acquire))
+        r->push_trace_render(make_trace_event("fade_complete", "render", monotonic_raw_ns(),
+                                              blocks_.load(std::memory_order_relaxed), nullptr, audible,
+                                              static_cast<int32_t>(hb)));
+      recorder_busy_.store(false);
+    }
     const uint64_t request = switch_seen_seq_;
     switch_phase_ = SwitchPhase::Idle;
     switch_incoming_ = -1;
@@ -6077,6 +6216,14 @@ void Daemon::warm_service() noexcept
     {
       release_warm_document(docs_[index], /*retire=*/false);
       warm_release_.store(0, std::memory_order_release);
+      if (recorder_trace_enabled_.load(std::memory_order_relaxed))
+      {
+        recorder_warm_busy_.store(true);
+        if (Recorder* r = recorder_live_.load(std::memory_order_acquire))
+          r->push_trace_warm(make_trace_event("warm_released", "warm", monotonic_raw_ns(),
+                                              blocks_.load(std::memory_order_relaxed), nullptr, index));
+        recorder_warm_busy_.store(false);
+      }
     }
   }
   const unsigned cool = warm_cool_.load(std::memory_order_acquire);
@@ -6169,6 +6316,14 @@ void Daemon::warm_service() noexcept
       // that index next -- from reading a stale release as a fresh one.
       if (warm_release_.load(std::memory_order_acquire) == static_cast<unsigned>(held + 1))
         warm_release_.store(0, std::memory_order_release);
+      if (recorder_trace_enabled_.load(std::memory_order_relaxed))
+      {
+        recorder_warm_busy_.store(true);
+        if (Recorder* r = recorder_live_.load(std::memory_order_acquire))
+          r->push_trace_warm(make_trace_event("warm_released", "warm", monotonic_raw_ns(),
+                                              blocks_.load(std::memory_order_relaxed), nullptr, held));
+        recorder_warm_busy_.store(false);
+      }
       doc = nullptr;
       continue;
     }
@@ -6556,6 +6711,14 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     out["dropped"] = recorder_->dropped();
     out["inserted"] = recorder_->inserted();
     out["xruns"] = recorder_->xruns();
+    out["tap_nodes"] = recorder_->options().tap_nodes;
+    out["trace"] = recorder_->options().trace;
+    out["switch_window_ram"] = recorder_->options().switch_window_ram;
+    out["streaming"] = recorder_->streaming();
+    out["trace_events"] = recorder_->trace_events();
+    out["trace_overflows"] = recorder_->trace_overflows();
+    out["stream_bytes"] = recorder_->stream_bytes();
+    out["switches_captured"] = recorder_->switches_captured();
     const std::string failure = recorder_->write_error();
     if (!failure.empty())
       out["error"] = failure;
@@ -7207,10 +7370,68 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       end_recording();
       return ok_response(id, {{"record", recording_json()}});
     }
+    if (action == "mark")
+    {
+      if (recorder_live_.load() == nullptr || recorder_ == nullptr)
+        return error_response(id, "not_recording", "nothing is being recorded");
+      if (!doc.contains("label") || !doc["label"].is_string() || doc["label"].get<std::string>().empty())
+        return error_response(id, "bad_request", "'label' must be a non-empty string");
+      if (!recorder_->options().trace)
+        return error_response(id, "trace_disabled", "recording was started without trace=true");
+      const std::string label = doc["label"].get<std::string>();
+      uint64_t trigger_ns = 0;
+      if (doc.contains("trigger_ns") && doc["trigger_ns"].is_number_unsigned())
+        trigger_ns = doc["trigger_ns"].get<uint64_t>();
+      const uint64_t t_ns = monotonic_raw_ns();
+      const uint64_t period = recorder_->periods();
+      const bool queued = recorder_->push_trace_control(
+        make_trace_event("slate_mark", "control", t_ns, period, label.c_str(), -1, 0, trigger_ns));
+      return ok_response(id, {{"label", label}, {"t_ns", t_ns}, {"period", period}, {"queued", queued}});
+    }
     if (action != "start")
-      return error_response(id, "bad_request", "'action' is start, stop or status, not '" + action + "'");
+      return error_response(id, "bad_request", "'action' is start, stop, mark or status, not '" + action + "'");
 
-    if (config_.record_dir.empty())
+    RecorderOptions opts;
+    if (doc.contains("tap_nodes"))
+    {
+      if (!doc["tap_nodes"].is_boolean())
+        return error_response(id, "bad_request", "'tap_nodes' must be a boolean");
+      opts.tap_nodes = doc["tap_nodes"].get<bool>();
+    }
+    if (doc.contains("trace"))
+    {
+      if (!doc["trace"].is_boolean())
+        return error_response(id, "bad_request", "'trace' must be a boolean");
+      opts.trace = doc["trace"].get<bool>();
+    }
+    if (doc.contains("switch_window_ram"))
+    {
+      if (!doc["switch_window_ram"].is_boolean())
+        return error_response(id, "bad_request", "'switch_window_ram' must be a boolean");
+      opts.switch_window_ram = doc["switch_window_ram"].get<bool>();
+    }
+    if (doc.contains("switch_window_pre_s"))
+    {
+      if (!doc["switch_window_pre_s"].is_number() || doc["switch_window_pre_s"].get<double>() < 0.0)
+        return error_response(id, "bad_request", "'switch_window_pre_s' must be >= 0");
+      opts.switch_window_pre_s = doc["switch_window_pre_s"].get<double>();
+    }
+    if (doc.contains("switch_window_post_s"))
+    {
+      if (!doc["switch_window_post_s"].is_number() || doc["switch_window_post_s"].get<double>() < 0.0)
+        return error_response(id, "bad_request", "'switch_window_post_s' must be >= 0");
+      opts.switch_window_post_s = doc["switch_window_post_s"].get<double>();
+    }
+    if (doc.contains("stream_to"))
+    {
+      if (!doc["stream_to"].is_string() ||
+          !parse_stream_target(doc["stream_to"].get<std::string>(), opts.stream_host, opts.stream_port))
+        return error_response(id, "bad_request", "'stream_to' must be 'host:port'");
+    }
+    if (config_.cpu > 0)
+      opts.writer_cpu = 0;
+
+    if (config_.record_dir.empty() && opts.stream_host.empty())
       return error_response(id, "record_disabled", "recording is off: record_dir is empty");
     if (recorder_live_.load() != nullptr)
       return error_response(id, "record_busy", "already recording '" + recording_name_ + "'");
@@ -7236,8 +7457,13 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     format.playback_channels = active_playback_channels_.load();
     format.format = static_cast<PcmFormat>(active_format_.load());
 
-    std::error_code ignored;
-    std::filesystem::create_directories(config_.record_dir, ignored);
+    std::string record_subdir;
+    if (!config_.record_dir.empty())
+    {
+      std::error_code ignored;
+      std::filesystem::create_directories(config_.record_dir, ignored);
+      record_subdir = config_.record_dir + "/" + name;
+    }
 
     // Enough to read the files without this conversation: what the channels are and what was
     // running when the recording started.
@@ -7256,20 +7482,45 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     meta["rig_name"] = current_name_;
     meta["generation"] = generation_;
     meta["chains"] = chains_json();
+
+    nlohmann::json plan_nodes = nlohmann::json::array();
+    const DocRuntime& active_doc = active_document();
+    for (int c = 0; c < active_doc.chain_count.load(std::memory_order_relaxed) && c < kMaxChains; ++c)
+    {
+      const PlanSlot* slot = active_doc.chains[c].reported_slot.load(std::memory_order_acquire);
+      if (slot == nullptr || slot->plan == nullptr)
+        continue;
+      const graph::RenderPlan& plan = *slot->plan;
+      for (std::size_t ni = 0; ni < plan.nodes().size(); ++ni)
+      {
+        plan_nodes.push_back({{"chain", c},
+                              {"node_index", ni},
+                              {"id", ni < plan.node_ids().size() ? plan.node_ids()[ni] : std::string()},
+                              {"element", plan.element_of(ni)},
+                              {"role", plan.role_of(ni)}});
+      }
+    }
+    meta["plan_nodes"] = std::move(plan_nodes);
+    meta["options"] = {{"tap_nodes", opts.tap_nodes},
+                       {"trace", opts.trace},
+                       {"switch_window_ram", opts.switch_window_ram},
+                       {"streaming", !opts.stream_host.empty()}};
     meta["files"] = {{"capture.wav", "every capture channel, as the device delivered it"},
                      {"playback.wav", "every playback period the render loop offered, dropped or not"},
                      {"events.tsv", "per period: dropped, inserted (after it), xrun, burst; gap = ring overflow"}};
 
     std::string error;
     recorder_.reset();
-    recorder_ = Recorder::start(config_.record_dir + "/" + name, format, seconds, meta.dump(2), error);
+    recorder_ = Recorder::start(record_subdir, format, seconds, meta.dump(2), opts, error);
     if (recorder_ == nullptr)
       return error_response(id, "record_failed", error);
     recording_name_ = name;
-    recorder_live_.store(recorder_.get());
+    recorder_taps_enabled_.store(opts.tap_nodes, std::memory_order_release);
+    recorder_trace_enabled_.store(opts.trace, std::memory_order_release);
+    recorder_live_.store(recorder_.get(), std::memory_order_release);
     if (config_.verbose)
       std::fprintf(stderr, "[namchaind] recording '%s' for up to %.0f s in %s\n", name.c_str(), seconds,
-                   recorder_->directory().c_str());
+                   recorder_->directory().empty() ? "(stream)" : recorder_->directory().c_str());
     return ok_response(id, {{"record", recording_json()}});
   }
 
@@ -7654,6 +7905,23 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       if (!doc["lite_first"].is_boolean())
         return error_response(id, "bad_request", "'lite_first' must be a boolean");
       lite_first = doc["lite_first"].get<bool>();
+    }
+    uint64_t trigger_ns = 0;
+    if (doc.contains("trigger_ns") && doc["trigger_ns"].is_number_unsigned())
+      trigger_ns = doc["trigger_ns"].get<uint64_t>();
+    std::string trigger_source;
+    if (doc.contains("trigger_source") && doc["trigger_source"].is_string())
+      trigger_source = doc["trigger_source"].get<std::string>();
+    if (recorder_trace_enabled_.load(std::memory_order_relaxed))
+    {
+      if (Recorder* r = recorder_live_.load(std::memory_order_acquire))
+      {
+        const std::string rig_name = doc["rig"].get<std::string>();
+        r->push_trace_control(make_trace_event("trigger_rx",
+                                               trigger_source.empty() ? "control" : trigger_source.c_str(),
+                                               monotonic_raw_ns(), blocks_.load(), rig_name.c_str(), -1, 0,
+                                               trigger_ns));
+      }
     }
     nlohmann::json body;
     // An object rather than null, because it is merged into the reply: a warm switch fills nothing in

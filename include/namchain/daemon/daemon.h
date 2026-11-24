@@ -1648,6 +1648,20 @@ private:
   std::string recording_name_;
   std::atomic<Recorder*> recorder_live_{nullptr};
   std::atomic<bool> recorder_busy_{false};
+  std::atomic<bool> recorder_warm_busy_{false};
+  std::atomic<bool> recorder_taps_enabled_{false};
+  std::atomic<bool> recorder_trace_enabled_{false};
+  std::vector<float> tap_samples_;
+  std::vector<graph::NodeTap> tap_entries_;
+  graph::TapSink tap_sink_;
+  uint64_t period_t_capture_ns_ = 0;
+  uint64_t period_t_render_start_ns_ = 0;
+  uint64_t period_t_render_end_ns_ = 0;
+  uint64_t period_t_playback_write_ns_ = 0;
+  float period_fade_alpha_start_ = 0.0f;
+  float period_fade_alpha_end_ = 0.0f;
+  bool period_switch_fading_ = false;
+  bool period_warm_hold_ = false;
 };
 
 } // namespace daemon
