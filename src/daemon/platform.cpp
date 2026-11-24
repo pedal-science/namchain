@@ -189,13 +189,24 @@ int open_signal_reader(const sigset_t& mask, std::string& error)
   });
   reader->handle = reader->thread.native_handle();
   // Unqualified: Darwin defines sigismember as both a function and a macro, and `::` picks a
-  // fight with the macro.
+  // fight with the macro. Skip signals whose disposition is SIG_IGN (e.g. SIGHUP under nohup or
+  // detached shells), because XNU drops pthread_kill for ignored signals instead of delivering
+  // them to sigwait().
+  int fallback_signal = 0;
   for (int candidate = 1; candidate < NSIG; ++candidate)
-    if (sigismember(&waited, candidate) == 1)
-    {
-      reader->wake_signal = candidate;
-      break;
-    }
+  {
+    if (sigismember(&waited, candidate) != 1)
+      continue;
+    if (fallback_signal == 0)
+      fallback_signal = candidate;
+    struct sigaction sa{};
+    if (::sigaction(candidate, nullptr, &sa) == 0 && sa.sa_handler == SIG_IGN)
+      continue;
+    reader->wake_signal = candidate;
+    break;
+  }
+  if (reader->wake_signal == 0)
+    reader->wake_signal = fallback_signal;
 
   {
     const std::lock_guard<std::mutex> lock(readers_mutex);
