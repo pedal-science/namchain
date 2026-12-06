@@ -67,10 +67,13 @@ model deleted from the library -- would otherwise start silent with nothing play
 boot guard would take the failed engine for a broken system (pedal.project, vip's first card,
 2026-09-30).
 
-When the library changes, a rig with stand-ins is re-resolved: `engine.assets` with `refresh` (what
-pedald sends after an upload) and SIGHUP both republish it, so a model copied in afterwards
-replaces its stand-in without anyone touching the rig. Whether a chain changed is decided on the
-resolved document, so this is a new generation for exactly the chains it affects.
+With `require_guarded_rig_writes` enabled, a refresh updates the library listing. The playing
+rig keeps its stand-ins until a fresh guarded document change resolves the assets again.
+That applies to both SIGHUP and the refresh pedald sends after a library upload.
+
+In compatibility mode, `engine.assets` with `refresh` republishes a rig with stand-ins and SIGHUP
+reloads the rig. Whether a chain changed is decided on the resolved document, so a newly resolved
+asset produces a new generation for the chains it affects.
 
 Only a 1->1 block can stand in (it needs a dry path). A reference on any other node still refuses the
 document as **`asset_missing`**. The message is the same in both cases, naming the library that was

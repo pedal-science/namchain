@@ -366,6 +366,8 @@ bool load_config_file(const std::string& path, Config& config, std::string& erro
                                       "cpu",        "lock_memory",  "output_queue_periods",
                                       "output_queue_floor_periods", "fade_ms", "cost_table", "device_retry_ms",
                                       "render_threads", "levels", "levels_rate_hz", "levels_first_frame",
+                                      "retain_edit_outcomes",
+                                      "require_guarded_rig_writes",
                                       "levels_publish_period",
                                       "reclamation_timeout_ms", "verbose", "capture_path", "playback_path",
                                       "tcp_listen", "tcp_address", "tcp_port", "tcp_max_connections",
@@ -457,6 +459,8 @@ bool load_config_file(const std::string& path, Config& config, std::string& erro
       !read_int(doc, "reclamation_timeout_ms", config.reclamation_timeout_ms, path, error) ||
       !read_bool(doc, "lock_memory", config.lock_memory, path, error) ||
       !read_bool(doc, "levels", config.levels, path, error) ||
+      !read_bool(doc, "retain_edit_outcomes", config.retain_edit_outcomes, path, error) ||
+      !read_bool(doc, "require_guarded_rig_writes", config.require_guarded_rig_writes, path, error) ||
       !read_bool(doc, "levels_first_frame", config.levels_first_frame, path, error) ||
       !read_bool(doc, "levels_publish_period", config.levels_publish_period, path, error) ||
       !read_double(doc, "levels_rate_hz", config.levels_rate_hz, path, error) ||

@@ -20,6 +20,11 @@ namespace daemon
 /// "whatever the platform chooses" or "start silent and wait for a rig.load", not a missing value.
 struct Config
 {
+  /// Reserve and retain guarded preset-edit outcomes for a local durable consumer.
+  bool retain_edit_outcomes = false;
+  /// Require live handoffs for document writes on every control transport.
+  bool require_guarded_rig_writes = false;
+
   BackendKind backend = BackendKind::AlsaRaw;
   /// Device spec for the device backends. On Linux an ALSA spec: "hw:CARD=<id>", "hw:<id>,<d>",
   /// "hw:4,0", "4,0", or a /dev/snd path. On macOS a CoreAudio device UID, empty asking for the
@@ -178,6 +183,8 @@ struct Config
   /// drive a switch mid-render through the real protocol needs the device thread to spend wall time
   /// on a block. Zero is off.
   unsigned warm_test_pace_us = 0;
+  /// Delay the guarded document compiler in tests. Never parsed from a configuration.
+  unsigned test_live_compile_ms = 0;
   /// \brief Test hooks on the `null` backend: N driver xruns charged to `start`, and one read failure
   /// at period N. Never parsed, 0 is off; see BackendConfig for why each exists.
   ///

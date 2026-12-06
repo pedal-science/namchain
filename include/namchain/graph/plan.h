@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -147,6 +148,15 @@ struct ParamDesc
   /// For an option whose values are not known until runtime: `"models"` or `"irs"`, resolved through
   /// the device's asset registry (slice D).
   const char* options_from = nullptr;
+  /// Another spelling that sets the same live control and replaces this value in the document.
+  const char* live_peer = nullptr;
+};
+
+struct ParamUpdate
+{
+  uint32_t node;
+  uint32_t param;
+  float value;
 };
 
 /// A node type's vtable. `create`/`destroy` run on the control thread while a plan is built;
@@ -226,6 +236,9 @@ struct NodeType
   /// its state untouched rather than jumping: an unramped step is the click this exists to avoid
   /// (§5.3, the `smooth` op class). Nothing here may allocate, lock or throw.
   bool (*set_param)(void* state, uint32_t param_id, float value) noexcept = nullptr;
+  /// Optional nonmutating check for a node with additional constraints on an ordered batch of
+  /// resolved parameters. A setter must accept any such batch that passes this and schema checks.
+  bool (*check_params)(const void* state, std::span<const ParamUpdate> updates) noexcept = nullptr;
   /// \brief An engine-internal type: compiled like any other, but never offered to a client.
   ///
   /// `engine.schema` leaves it out and a document may not name it; only the engine places one, as
@@ -362,6 +375,7 @@ struct PlanNode
   /// back to a node that never stopped running. \ref RenderPlan::set_bypass changes it on the render
   /// path, and the flag is then where the node is going: \ref bypass_fade says it is still on its way.
   bool bypass = false;
+  bool bypass_base = false;
   /// The length in frames of a bypass crossfade in progress, 0 when the node is settled.
   int bypass_fade = 0;
   /// How many frames of that crossfade have played.
@@ -440,7 +454,8 @@ public:
   RenderPlan& operator=(const RenderPlan&) = delete;
 
   /// Render one block. \p input and \p output are mono and \p frames long. RT-safe.
-  void execute(const float* input, float* output, int frames, TapSink* taps = nullptr) noexcept;
+  void execute(const float* input, float* output, int frames, TapSink* taps = nullptr,
+               uint32_t held_bypass = UINT32_MAX, uint64_t load = 0) noexcept;
 
   /// \brief Resolve a node id and a param name to what \ref set_param takes.
   ///
@@ -486,6 +501,11 @@ public:
   /// locks; the node smooths the change over its own ramp, so this is the no-recompile, no-click
   /// path of §5.3's `smooth` class.
   bool set_param(std::size_t node_index, uint32_t param_id, float value) noexcept;
+
+  /// Check a resolved batch grouped by node without mutating any node state.
+  bool check_params(std::span<const render::ParamUpdate> updates) const noexcept;
+  /// Return the canonical authority ID and the alternative spelling, if present.
+  uint32_t param_authority(uint32_t node, uint32_t param, const char*& peer) const noexcept;
 
   /// \brief Render path: bypass one node, or bring it back, with an equal-power crossfade of
   /// \p frames between its output and its input.
@@ -575,6 +595,8 @@ private:
   RenderPlan() = default;
 
   std::vector<PlanNode> nodes_;    // topological order
+  uint32_t held_bypass_ = UINT32_MAX;
+  uint64_t held_load_ = 0;
   std::vector<std::string> node_ids_; // parallel to nodes_, for id -> index resolution
   std::vector<float*> buffers_;    // all from the arena
   /// Per node, whether the non-finite guard has failed it. Written by the render thread, read for a

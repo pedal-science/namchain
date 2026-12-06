@@ -16,10 +16,16 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <future>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "namchain/assets/registry.h"
@@ -36,6 +42,7 @@
 #include "namchain/io/backend.h"
 #include "namchain/level.h"
 #include "namchain/rt/arena.h"
+#include "namchain/tuner.h"
 
 #include <json.hpp>
 
@@ -88,6 +95,22 @@ struct Session
   /// This connection's number, handed back by `engine.hello` and named in the `origin` of every event
   /// it causes. 0 is the engine itself (a reload, the startup rig), so a real connection starts at 1.
   uint64_t id = 0;
+  /// Authenticated TCP loopback is the pedal service's local control transport.
+  bool loopback = false;
+  struct LivePermit
+  {
+    uint64_t id;
+    uint64_t load;
+    uint64_t graph_revision;
+    uint64_t authority;
+    uint64_t document_seq;
+    uint64_t mute_revision;
+    uint64_t tuner_revision;
+    std::chrono::steady_clock::time_point expires;
+  };
+  std::deque<LivePermit> permits;
+  uint64_t last_live_request = 0;
+  uint64_t last_live_gesture = 0;
   /// What the client called itself in `engine.hello`: for an event's `origin`, and for a person
   /// reading a log. Never trusted for anything.
   std::string client_name;
@@ -101,10 +124,11 @@ struct Session
     bool params = false; ///< rig.params
     bool state = false;  ///< engine.state, engine.mute
     bool assets = false; ///< engine.assets
+    bool outcomes = false; ///< rig.live.outcome
     bool echo = true;    ///< also the events this connection caused
     bool documents = true;
     unsigned min_interval_ms = 50;
-    bool any() const { return rig || params || state || assets; }
+    bool any() const { return rig || params || state || assets || outcomes; }
   } subscription;
 };
 
@@ -475,7 +499,8 @@ private:
   /// `full` (what became of the Full behind it). Untouched when \p lite_first is false, and may be
   /// null.
   bool load_rig(const std::string& rig_path, std::string& error, std::string* error_code = nullptr,
-                bool admit_over_budget = false, bool lite_first = false, nlohmann::json* steps = nullptr);
+                bool admit_over_budget = false, bool lite_first = false, nlohmann::json* steps = nullptr,
+                const graph::Document* checked_document = nullptr);
   /// \brief P8's two-step publish: the Lite document first, the Full behind it. Control thread.
   ///
   /// The Lite compiles in about a third of the time, so the rig starts playing about that much
@@ -546,7 +571,8 @@ private:
   /// \param prepared the candidate publish; untouched on failure except where an error is reported.
   bool prepare_publish(const graph::Document& document, const std::string& path, const std::string& source,
                        const std::string& base_dir, bool admit_over_budget, bool lite_first, bool catching_up,
-                       PreparedPublish& prepared, std::string& error, std::string* error_code);
+                       PreparedPublish& prepared, std::string& error, std::string* error_code,
+                       bool fresh_activation = false);
 
   /// \brief What a prepare produced, as one string a second prepare can be compared against. See
   /// \ref PreparedPublish::stamp.
@@ -602,7 +628,6 @@ private:
   /// -1 for a parameter of the node itself.
   bool publish_param(const std::string& chain_id, const std::string& node, int port, const std::string& param,
                      double value, std::string& error);
-  bool push_slot(uint32_t chain, uint32_t chain_count, PlanSlot* slot);
   /// \brief Compile \p document and hand it to the warm thread, so that switching to it is a
   /// handover rather than a load (docs/warm-set.md).
   ///
@@ -632,7 +657,8 @@ private:
   /// body says `switched: warm` with `lite_first: false`.
   /// \param steps receives what the cold path's `lite_first` publish did (\ref publish_lite_first).
   bool switch_to(const std::string& rig, bool fallback, std::string& error, std::string* error_code,
-                 nlohmann::json& body, bool lite_first = false, nlohmann::json* steps = nullptr);
+                 nlohmann::json& body, bool lite_first = false, nlohmann::json* steps = nullptr,
+                 const graph::Document* checked_document = nullptr);
   /// \brief Catch the control thread's view up with a switch the render thread has performed.
   ///
   /// A warm switch changes which document is audible without a publish, so the fields that describe
@@ -749,7 +775,7 @@ private:
   void finish_device(std::string& error);
   void close_device();
   void fail_device(const std::string& reason);
-  void drain_commands(DocRuntime& doc);
+  void drain_commands(DocRuntime& doc, std::optional<std::span<const PlanCommand>> publication = std::nullopt);
   /// \brief Run one chain's plans for this block, on the participant's share of them.
   ///
   /// The planes it reads and writes are the document's, so a document is only ever passed to the
@@ -766,7 +792,7 @@ private:
   void publish_warm_input() noexcept;
   /// \brief Advance a document switch by a block, before the plans run: ask for the incoming
   /// document, take it over when the warm thread has let go of it, and start the fade. Render thread.
-  void switch_begin() noexcept;
+  void switch_begin(std::chrono::steady_clock::time_point block_start, const BackendInfo& info) noexcept;
   /// \brief Finish a block: what the device hears is the audible document's bus, or the crossfade
   /// between two of them while a switch runs. Render thread.
   void switch_mix(int frames) noexcept;
@@ -991,6 +1017,7 @@ private:
     /// \ref PreparedPublish::stamp for the prepare the compile was started from: if a second prepare
     /// of the same document says something else, the compiled plans are not the ones to install.
     std::string stamp;
+    uint64_t live_document_revision = 0;
     render::CompileOptions options;
     std::vector<graph::Graph> graphs; ///< one per chain, as the compile will read them
     std::vector<int> input_channel, output_channel;
@@ -1069,6 +1096,7 @@ private:
     /// moved; `param_slots` finds a value's entry by its chain, address and parameter.
     std::vector<nlohmann::json> params;
     std::vector<std::string> param_keys;
+    std::string params_load_id;
     std::chrono::steady_clock::time_point params_sent{};
   };
   /// \name Events
@@ -1081,8 +1109,8 @@ private:
   /// for a connection that said `documents: false`; empty means the frame has no document.
   void emit_event(const char* kind, const nlohmann::json& frame, uint64_t origin,
                   const nlohmann::json& without_document = nlohmann::json());
-  /// Queue one ramped value for every `params` subscriber; it is sent coalesced.
-  void emit_param(const nlohmann::json& value, const std::string& key, uint64_t origin);
+  /// Queue a complete revision for every `params` subscriber, coalescing by key.
+  void emit_params(const std::vector<std::pair<std::string, nlohmann::json>>& values, uint64_t origin);
   /// Queue one frame on \p connection, minding the cap.
   void enqueue_event(Connection& connection, std::string frame);
   /// Turn \p connection's waiting values into one `rig.params` frame, now.
@@ -1098,9 +1126,11 @@ private:
   nlohmann::json state_snapshot();
   /// What identifies the running document for "did anything change": its path, source and contents.
   std::string document_identity() const;
-  /// After a replacement: if the document is not what it was (\p before), move `seq` and say so.
+  /// A new activation or a changed document advances \c seq and emits a replacement.
   void note_replaced(const char* why, const std::string& before, const nlohmann::json& origin,
-                     uint64_t origin_id);
+                     uint64_t origin_id, bool activation = true, uint64_t edit_position = 0);
+  void emit_replacement(const char* why, const nlohmann::json& origin, uint64_t origin_id,
+                        uint64_t edit_position = 0);
   /// The `engine.assets` event, after a rescan.
   void note_assets(const nlohmann::json& origin, uint64_t origin_id);
   /// The health issues: stable codes, severities and counts (engine.status's `issues`).
@@ -1115,6 +1145,148 @@ private:
   // document apply can turn into (every value a kept node changed is one command), because a document
   // publish is all-or-nothing: if every chain's commands do not fit, none of them is pushed.
   rt::SpscRing<PlanCommand> commands_{kMaxChains + 504};
+  std::atomic<uint64_t> commands_applied_{0};
+  using LiveTarget = std::array<uint32_t, 3>; // chain, resolved node, parameter authority
+  struct LiveEdit;
+  struct LiveGesture
+  {
+    std::vector<LiveTarget> targets;
+    uint64_t owner;
+    uint64_t id;
+    uint64_t sample;
+    bool interrupted = false;
+  };
+  struct LiveControl
+  {
+    LiveEdit* pending = nullptr;
+    std::shared_ptr<LiveGesture> gesture;
+    uint64_t authority = 0;
+  };
+  enum class LiveClaim { Pending, Applying, Superseded };
+  enum class LiveResult { Pending, Applied, Expired, Superseded, StaleLoad, TargetUnavailable };
+  struct LiveChainUpdates
+  {
+    std::vector<render::ParamUpdate> updates;
+    const PlanSlot* slot = nullptr;
+    uint32_t chain = 0;
+    uint64_t generation = 0;
+  };
+  struct LiveEdit
+  {
+    std::vector<LiveChainUpdates> chains;
+    std::vector<std::shared_ptr<LiveControl>> controls;
+    std::size_t dispatch_count = 0;
+    uint64_t authority = 0;
+    uint64_t load = 0;
+    uint64_t graph_revision = 0;
+    std::chrono::steady_clock::time_point expires;
+    nlohmann::json reply;
+    nlohmann::json changes;
+    bool retain = false;
+    uint64_t graph_position = 0;
+    std::string preset_id;
+    std::string rig_name;
+    std::atomic<LiveClaim> claim{LiveClaim::Pending};
+    std::atomic<LiveResult> result{LiveResult::Pending};
+    uint64_t block = 0;
+  };
+  struct LiveDocumentCompile
+  {
+    PrebuiltPlans plans;
+    std::string error;
+  };
+  struct LiveSelection
+  {
+    std::string path;
+    nlohmann::json recall;
+    bool prefer_warm = false;
+    bool fallback = true;
+    bool lite_first = false;
+  };
+  struct LiveDocument
+  {
+    PreparedPublish prepared;
+    std::optional<LiveSelection> selection;
+    std::stop_source cancel_compile;
+    std::future<LiveDocumentCompile> compiler;
+    PrebuiltPlans plans;
+    std::vector<PlanCommand> publication;
+    nlohmann::json reply, origin;
+    nlohmann::json retained_effect;
+    std::size_t retained_bytes = 0;
+    std::string preset_id;
+    uint64_t graph_position = 0;
+    uint64_t base_seq = 0, load = 0, graph_revision = 0, content = 0;
+    uint64_t warm_target = 0;
+    std::chrono::steady_clock::time_point expires;
+    bool handed_off = false;
+    bool finished = false;
+    std::atomic<LiveClaim> claim{LiveClaim::Pending};
+    std::atomic<LiveResult> result{LiveResult::Pending};
+    uint64_t block = 0;
+  };
+  // Only one candidate owns background compile resources. The renderer sees it only after the
+  // control thread has revalidated it and publishes its final result before ownership is reclaimed.
+  std::unique_ptr<LiveDocument> live_document_;
+  std::atomic<LiveDocument*> live_document_handoff_{nullptr};
+  std::atomic<LiveDocument*> live_warm_selection_{nullptr};
+  static constexpr std::size_t live_capacity = 64;
+  static constexpr std::size_t live_batch_size = 16;
+  static constexpr std::size_t live_dispatch_capacity = 128;
+  // The control thread owns the entries. The renderer publishes a terminal result as its final
+  // access to each entry, so reclaiming completed entries never happens on the render path.
+  rt::SpscRing<LiveEdit*> live_commands_{live_capacity};
+  std::deque<LiveEdit> live_pending_;
+  std::size_t live_dispatches_ = 0;
+  std::deque<nlohmann::json> live_results_;
+  // Applied preset edits are retained independently of the evictable request-result cache.
+  static constexpr std::size_t edit_feed_capacity = 64;
+  static constexpr std::size_t edit_feed_document_budget = 4u << 20;
+  struct RetainedEdit
+  {
+    nlohmann::json record;
+    std::size_t document_bytes = 0;
+  };
+  std::deque<RetainedEdit> edit_feed_;
+  std::size_t edit_feed_document_bytes_ = 0;
+  std::size_t edit_feed_reserved_ = 0;
+  uint64_t edit_feed_cursor_ = 0;
+  uint64_t edit_feed_ack_ = 0;
+  std::string edit_preset_id_;
+  uint64_t edit_preset_graph_revision_ = 0;
+  uint64_t edit_preset_graph_position_ = 0;
+  std::map<LiveTarget, std::shared_ptr<LiveControl>> live_controls_;
+  std::atomic<uint64_t> live_load_{0};
+  uint64_t live_ticket_ = 0;
+  uint64_t live_authority_ = 0;
+  uint64_t visible_authority_ = 0;
+  std::atomic<uint64_t> live_graph_revision_{0};
+  uint64_t live_document_revision_ = 0;
+  uint64_t live_cursor_ = 0;
+  std::string live_permit(const std::string& id, const nlohmann::json& doc, Session& session);
+  nlohmann::json live_outcome(uint64_t connection, uint64_t request) const;
+  std::string live_outcomes(const std::string& id, const nlohmann::json& doc) const;
+  std::string edit_feed(const std::string& id, const std::string& method, const nlohmann::json& doc,
+                        const Session& session);
+  bool recall_covers_edits(const graph::Document& candidate, const nlohmann::json& guard) const;
+  std::string queue_live_edit(const std::string& id, const nlohmann::json& doc, Session& session,
+                              const std::vector<PlanCommand>& commands, nlohmann::json changes);
+  void drain_live_edits(DocRuntime& doc, std::chrono::steady_clock::time_point block_start,
+                        const BackendInfo& info) noexcept;
+  LiveResult adopt_live_edit(DocRuntime& doc, LiveEdit& edit, std::chrono::nanoseconds budget,
+                             std::chrono::steady_clock::time_point output_by) noexcept;
+  std::string queue_live_document(const std::string& id, const nlohmann::json& doc, Session& session,
+                                  const graph::Document& document, nlohmann::json origin, bool from_patch = false,
+                                  std::optional<LiveSelection> selection = std::nullopt, bool performance = false);
+  void service_live_document();
+  void start_selection_promotion();
+  void drain_live_document(DocRuntime& doc, std::chrono::steady_clock::time_point block_start,
+                           const BackendInfo& info);
+  LiveResult adopt_live_document(DocRuntime& doc, LiveDocument& edit,
+                                 std::chrono::steady_clock::time_point block_start, const BackendInfo& info);
+  static const char* live_result_name(LiveResult result);
+  void record_live_outcome(nlohmann::json reply);
+  void publish_live_outcomes();
   // `fade + 2` blocks of grace. There is no fade yet, so two epochs; capacity is a publish storm's
   // worth (a local transition retires two slots: the plan it replaced and its own transitional one),
   // and a full queue is counted rather than silently growing.
@@ -1186,6 +1358,10 @@ private:
   uint64_t next_connection_id_ = 1;
   /// The document sequence: one per change to the running document (docs/daemon.md, `seq`).
   uint64_t doc_seq_ = 0;
+  /// The load scope is independent of the DSP plan generation and document edit sequence.
+  std::string engine_run_id_;
+  uint64_t load_seq_ = 0;
+  std::string load_id_;
   /// The last `engine.state` sent, and when it was last compared.
   nlohmann::json last_state_;
   std::chrono::steady_clock::time_point state_checked_{};
@@ -1202,6 +1378,81 @@ private:
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> mute_{false};
+  struct LiveOutputChange
+  {
+    std::chrono::steady_clock::time_point expires;
+    uint64_t load = 0;
+    uint64_t graph = 0;
+    uint64_t content = 0;
+    const PlanSlot* slot = nullptr;
+    int chain = -1;
+    bool muted = false;
+    bool conditional_unmute = false;
+    std::optional<bool> tuner_on;
+    uint64_t tuner_revision = 0;
+    uint64_t block = 0;
+    std::atomic<LiveResult> result{LiveResult::Pending};
+    nlohmann::json reply;
+    nlohmann::json origin;
+  };
+  uint64_t mute_revision_ = 0;
+  uint64_t master_mute_revision_ = 0;
+  uint64_t tuner_revision_ = 0;
+  // Effective output state published by the renderer: revision, mute preference and on.
+  std::atomic<uint64_t> tuner_flags_{0};
+  render::TunerInput tuner_input_;
+  std::vector<float> tuner_buffer_;
+  std::unique_ptr<LiveOutputChange> pending_output_change_;
+  std::atomic<LiveOutputChange*> output_change_handoff_{nullptr};
+  std::string queue_live_output(const std::string& id, const nlohmann::json& request, Session& session,
+                               nlohmann::json origin, int chain, bool muted, bool panic,
+                               std::optional<bool> tuner_on = std::nullopt);
+  nlohmann::json tuner_state(bool reading = false) const;
+  void adopt_live_output(DocRuntime& doc, const BackendInfo& info) noexcept;
+  void publish_live_output();
+  // Bypass is a device output route. This queue is separate from rig and parameter work.
+  struct BypassCommand
+  {
+    enum class Kind { Latch, Hold, Release };
+    uint64_t revision;
+    uint64_t expires_ns;
+    bool on;
+    Kind kind = Kind::Latch;
+  };
+  rt::SpscRing<BypassCommand> bypass_commands_{8};
+  uint64_t bypass_revision_ = 0;                // control thread
+  bool bypass_requested_ = false;              // control thread
+  uint64_t bypass_hold_connection_ = 0;        // control thread
+  std::string bypass_hold_token_;              // control thread
+  bool bypass_latched_ = false;                // render thread
+  bool bypass_held_ = false;                   // render thread
+  bool bypass_on_ = false;                     // render thread
+  std::atomic<uint64_t> bypass_rendered_{0};    // revision, held, latched, muted, expired, dry
+  bool release_output_hold();
+  nlohmann::json output_bypass_state() const;
+  enum class EffectHoldResult { Queued, Held, Expired, Stale, Released };
+  struct EffectHoldCommand
+  {
+    uint64_t serial = 0;
+    uint64_t load = 0;
+    uint64_t graph = 0;
+    uint64_t generation = 0;
+    uint64_t deadline_ns = 0;
+    const PlanSlot* slot = nullptr;
+    uint32_t chain = 0;
+    uint32_t node = 0;
+  };
+  rt::SpscRing<EffectHoldCommand> effect_holds_{2};
+  uint64_t effect_hold_serial_ = 0;
+  uint64_t effect_hold_owner_ = 0;
+  std::string effect_hold_token_, effect_hold_element_, effect_hold_load_;
+  std::atomic<uint64_t> effect_hold_cancelled_{0};
+  std::atomic<uint64_t> effect_hold_result_{0};
+  EffectHoldCommand rendered_effect_hold_{};
+  uint64_t effect_render_load_ = 0;
+  void advance_effect_hold(DocRuntime& doc, const BackendInfo& info) noexcept;
+  nlohmann::json effect_hold_state() const;
+  std::string handle_effect_hold(const std::string& id, const nlohmann::json& doc, Session& session);
   std::thread render_thread_;
   /// The worker threads behind `Config::render_threads`. Idle (one participant, no threads) unless
   /// the configuration asks for more; stopped with the render thread.
@@ -1349,6 +1600,7 @@ private:
   /// that has since been replaced is withdrawn rather than served.
   std::atomic<uint64_t> switch_request_content_{0};
   std::atomic<uint64_t> switch_request_seq_{0};
+  std::atomic<uint64_t> timed_switch_adopted_seq_{0};
   /// Device thread -> control thread: the request it has finished with, and what happened to it.
   std::atomic<uint64_t> switch_done_seq_{0};
   std::atomic<uint64_t> switches_{0};

@@ -845,7 +845,7 @@ std::unique_ptr<RenderPlan> RenderPlan::compile(const Graph& graph, const render
     plan_node.role = spec.role;
     // Bypass runs the node and replaces its output (see execute), so `create` still runs: the node's
     // state must stay warm for the un-bypass.
-    plan_node.bypass = spec.bypass;
+    plan_node.bypass = plan_node.bypass_base = spec.bypass;
     // A carried node keeps the instance it already has, state and all: that is the whole of a local
     // transition's saving (docs/transitions.md, "Local transitions"). Everything else is created here.
     const auto carried_instance = carried != nullptr ? carried->find(spec.id) : CarriedInstances::const_iterator{};
@@ -957,8 +957,44 @@ std::size_t RenderPlan::failed_node_count() const noexcept
   return count;
 }
 
-void RenderPlan::execute(const float* input, float* output, int frames, TapSink* taps) noexcept
+static void transition_bypass(PlanNode& node, bool bypass, int frames) noexcept
 {
+  if (node.bypass == bypass)
+    return;
+  node.bypass = bypass;
+  if (node.bypass_fade > 0)
+  {
+    node.bypass_position = std::max(0, node.bypass_fade - 1 - node.bypass_position);
+    return;
+  }
+  node.bypass_fade = std::max(frames, 1);
+  node.bypass_position = 0;
+}
+
+void RenderPlan::execute(const float* input, float* output, int frames, TapSink* taps,
+                         uint32_t held_bypass, uint64_t load) noexcept
+{
+  if (held_bypass >= nodes_.size())
+    held_bypass = UINT32_MAX;
+  if (held_bypass_ != held_bypass || (held_bypass_ != UINT32_MAX && held_load_ != load))
+  {
+    if (held_bypass_ != UINT32_MAX)
+    {
+      auto& previous = nodes_[held_bypass_];
+      if (held_load_ == load)
+        transition_bypass(previous, previous.bypass_base, frames);
+      else
+      {
+        // A reused warm plan must start the new load without a tail from a former hold.
+        previous.bypass = previous.bypass_base;
+        previous.bypass_fade = previous.bypass_position = 0;
+      }
+    }
+    held_bypass_ = held_bypass;
+    held_load_ = load;
+    if (held_bypass_ != UINT32_MAX)
+      transition_bypass(nodes_[held_bypass_], true, frames);
+  }
   // Contract: frames <= max_quantum(), which is what every node was created for.
   //
   // The graph input is handed to the input node rather than written into its buffer here. That is
@@ -1212,23 +1248,60 @@ bool RenderPlan::set_param(std::size_t node_index, uint32_t param_id, float valu
   return type->set_param(nodes_[node_index].state, param_id, value);
 }
 
+bool RenderPlan::check_params(std::span<const render::ParamUpdate> updates) const noexcept
+{
+  while (!updates.empty())
+  {
+    const auto index = updates.front().node;
+    if (index >= nodes_.size())
+      return false;
+    const auto& node = nodes_[index];
+    const auto& type = *node.type;
+    if (!type.set_param || !type.params || !node.state)
+      return false;
+    std::size_t count = 0;
+    do
+    {
+      const auto& update = updates[count++];
+      if (update.param == 0 || update.param > static_cast<uint32_t>(type.param_count) || !std::isfinite(update.value))
+        return false;
+      const auto& param = type.params[update.param - 1];
+      if (!param.rampable || !param.patchable ||
+          (param.has_min && (param.min_inclusive ? update.value < static_cast<float>(param.min)
+                                                : update.value <= static_cast<float>(param.min))) ||
+          (param.has_max && (param.max_inclusive ? update.value > static_cast<float>(param.max)
+                                                : update.value >= static_cast<float>(param.max))))
+        return false;
+    } while (count < updates.size() && updates[count].node == index);
+    if (type.check_params && !type.check_params(node.state, updates.first(count)))
+      return false;
+    updates = updates.subspan(count);
+  }
+  return true;
+}
+
+uint32_t RenderPlan::param_authority(uint32_t node, uint32_t param, const char*& peer) const noexcept
+{
+  peer = nullptr;
+  const auto& type = *nodes_[node].type;
+  if (param == 0 || param > static_cast<uint32_t>(type.param_count))
+    return param;
+  peer = type.params[param - 1].live_peer;
+  if (peer)
+    for (int i = 0; i < type.param_count; ++i)
+      if (std::strcmp(peer, type.params[i].id) == 0)
+        return std::min(param, static_cast<uint32_t>(i + 1));
+  return param;
+}
+
 bool RenderPlan::set_bypass(std::size_t node_index, bool bypass, int frames) noexcept
 {
   if (!node_bypassable(node_index))
     return false;
   PlanNode& node = nodes_[node_index];
-  if (node.bypass == bypass)
-    return true;
-  node.bypass = bypass;
-  if (node.bypass_fade > 0)
-  {
-    // Turned around mid-fade: the weights are a quarter turn, so the fade the other way passes through
-    // the same pair of weights at the mirrored position, and the signal carries on from where it is.
-    node.bypass_position = std::max(0, node.bypass_fade - 1 - node.bypass_position);
-    return true;
-  }
-  node.bypass_fade = std::max(frames, 1);
-  node.bypass_position = 0;
+  node.bypass_base = bypass;
+  if (node_index != held_bypass_)
+    transition_bypass(node, bypass, frames);
   return true;
 }
 

@@ -273,6 +273,7 @@ TEST_CASE("a config file sets the fields the daemon uses")
     "lock_memory": false,
     "output_queue_periods": 4,
     "output_queue_floor_periods": 2,
+    "require_guarded_rig_writes": true,
     "fade_ms": 2.5,
     "cost_table": "/etc/namchain/vip-cost.json",
     "device_retry_ms": 500,
@@ -313,6 +314,7 @@ TEST_CASE("a config file sets the fields the daemon uses")
   CHECK_FALSE(config.lock_memory);
   CHECK(config.output_queue_periods == 4u);
   CHECK(config.output_queue_floor_periods == 2u);
+  CHECK(config.require_guarded_rig_writes);
   CHECK(config.fade_ms == doctest::Approx(2.5));
   CHECK(config.cost_table == "/etc/namchain/vip-cost.json");
   CHECK(config.device_retry_ms == 500u);
@@ -4964,6 +4966,726 @@ bool wait_status(Daemon& daemon, const std::function<bool(const nlohmann::json&)
 }
 
 } // namespace
+
+TEST_CASE("output bypass keeps dry audio through a rig change and mute stays independent")
+{
+  TempDir dir;
+  write_file(dir.path / "half.json", kGainHalfRig);
+  write_file(dir.path / "quarter.json", kGainQuarterRig);
+  write_stereo_wav(dir.path / "in.wav", 48000, 0.8f, -0.4f);
+  Config config = file_backend_config(dir, 2, 2);
+  config.rigs_root = dir.path.string();
+  config.rig = (dir.path / "half.json").string();
+  config.warm_test_pace_us = 2500;
+
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["blocks"] >= 5; }));
+  const auto bypass = request(daemon, R"({"method":"engine.output_bypass","toggle":true})");
+  REQUIRE_MESSAGE(bypass["ok"] == true, bypass.dump());
+  uint64_t dry = 0, changed = 0, muted = 0, resumed = 0;
+  auto checkpoint = [&](const std::string& route, uint64_t& block) {
+    return wait_status(daemon, [&](const auto& status) {
+      block = status.at("blocks").template get<uint64_t>();
+      return status.at("output_bypass").at("render_route") == route;
+    });
+  };
+  REQUIRE(checkpoint("dry", dry));
+  const auto loaded = request(daemon, R"({"method":"rig.load","rig":"quarter.json"})");
+  REQUIRE_MESSAGE(loaded["ok"] == true, loaded.dump());
+  REQUIRE(wait_status(daemon, [&](const auto& status) {
+    changed = status.at("blocks").template get<uint64_t>();
+    return !status.at("transition_active").template get<bool>() &&
+           status.at("audible_generation") == loaded["generation"] && changed > dry + 4;
+  }));
+  CHECK(request(daemon, R"({"method":"engine.output_bypass"})")["render_route"] == "dry");
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > changed + 4; }));
+  REQUIRE(request(daemon, R"({"method":"engine.mute","mute":true})")["ok"] == true);
+  REQUIRE(checkpoint("muted", muted));
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > muted + 4; }));
+  REQUIRE(request(daemon, R"({"method":"engine.mute","mute":false})")["ok"] == true);
+  REQUIRE(checkpoint("dry", resumed));
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > resumed + 4; }));
+  REQUIRE(request(daemon, R"({"method":"engine.output_bypass","on":false})")["ok"] == true);
+  REQUIRE(checkpoint("rig", resumed));
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > resumed + 4; }));
+  namchain::daemon::Session hold_owner;
+  hold_owner.id = 21;
+  const auto base_route = request(daemon, R"({"method":"engine.output_bypass"})");
+  REQUIRE(request(daemon, R"({"method":"engine.output_bypass","on":false})")["ok"] == true);
+  const nlohmann::json hold = {{"method", "engine.output_bypass"}, {"hold", "pressed"},
+    {"engine_run_id", base_route["engine_run_id"]}, {"if_revision", base_route["revision"]},
+    {"deadline_ns", namchain::daemon::monotonic_raw_ns() + 250000000}};
+  auto submit_hold = [&](const std::string& body) {
+    const auto reply = nlohmann::json::parse(daemon.handle_request(body, hold_owner));
+    REQUIRE_MESSAGE(reply["ok"] == true, reply.dump());
+  };
+  submit_hold(hold.dump());
+  uint64_t held = 0, released = 0;
+  REQUIRE(checkpoint("dry", held));
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > held + 4; }));
+  submit_hold(R"({"method":"engine.output_bypass","release":"pressed"})");
+  REQUIRE(checkpoint("rig", released));
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > released + 4; }));
+  daemon.request_stop();
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "closed"; }));
+
+  unsigned channels = 0;
+  const auto output = read_wav(dir.path / "out.wav", channels);
+  REQUIRE(channels == 2);
+  auto sample = [&](uint64_t block, unsigned channel) {
+    return output.at(2 * block * config.period_size + channel);
+  };
+  CHECK(sample(1, 0) == doctest::Approx(0.4f));
+  CHECK(sample(dry + 2, 0) == doctest::Approx(0.8f));
+  CHECK(sample(changed + 1, 0) == doctest::Approx(0.8f));
+  CHECK(sample(changed + 1, 1) == doctest::Approx(0.8f));
+  CHECK(sample(muted + 2, 0) == 0.0f);
+  CHECK(sample(resumed + 2, 0) == doctest::Approx(0.2f));
+  CHECK(sample(resumed + 2, 1) == 0.0f);
+  CHECK(sample(held + 2, 0) == doctest::Approx(0.8f));
+  CHECK(sample(released + 2, 0) == doctest::Approx(0.2f));
+}
+
+TEST_CASE("a momentary effect changes audio only on its original load")
+{
+  TempDir dir;
+  write_file(dir.path / "half.json", kGainHalfRig);
+  write_file(dir.path / "quarter.json", kGainQuarterRig);
+  write_stereo_wav(dir.path / "in.wav", 48000, 0.8f, -0.4f);
+  Config config = file_backend_config(dir, 2, 2);
+  config.rigs_root = dir.path.string();
+  config.rig = (dir.path / "half.json").string();
+  config.warm_test_pace_us = 2500;
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["blocks"] >= 5; }));
+  const auto before = request(daemon, R"({"method":"rig.get"})");
+  namchain::daemon::Session owner;
+  owner.id = 25;
+  auto edge = [&](const nlohmann::json& payload) {
+    auto command = payload;
+    command["method"] = "rig.effect_hold";
+    return nlohmann::json::parse(daemon.handle_request(command.dump(), owner));
+  };
+  const auto press = edge({{"hold", "first"}, {"element", "g"}, {"if_load", before["load_id"]},
+                           {"if_seq", before["seq"]},
+                           {"deadline_ns", namchain::daemon::monotonic_raw_ns() + 250000000}});
+  REQUIRE_MESSAGE(press["ok"] == true, press.dump());
+  uint64_t held = 0, quarter = 0;
+  REQUIRE(wait_status(daemon, [&](const auto& status) {
+    held = status["blocks"].template get<uint64_t>();
+    return status["effect_hold"]["held"] == true;
+  }));
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > held + 4; }));
+  CHECK(request(daemon, R"({"method":"rig.get"})")["document"] == before["document"]);
+  const auto switched = request(daemon, R"({"method":"rig.load","rig":"quarter.json"})");
+  REQUIRE_MESSAGE(switched["ok"] == true, switched.dump());
+  REQUIRE(wait_status(daemon, [&](const auto& status) {
+    return status["effect_hold"]["status"] == "stale_target" &&
+           status["audible_generation"] == switched["generation"] && status["transition_active"] == false;
+  }));
+  // A status reply samples the block counter before the transition fields. Read the counter again
+  // after observing completion so our file indices cannot point into the outgoing fade.
+  quarter = request(daemon, R"({"method":"engine.status"})")["status"]["blocks"].get<uint64_t>();
+  // A topology-preserving selection can report its generation before the gain's own
+  // five-millisecond ramp has settled. Sample after that ramp and still before release.
+  const uint64_t gain_ramp_blocks = (5 * config.sample_rate + 1000 * config.period_size - 1) /
+                                    (1000 * config.period_size);
+  const auto settled = quarter + gain_ramp_blocks + 2;
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > settled + 2; }));
+  CHECK(edge({{"release", "first"}, {"if_load", before["load_id"]}})["ok"] == true);
+  const auto released = request(daemon, R"({"method":"engine.status"})")["status"]["blocks"].get<uint64_t>();
+  REQUIRE(wait_status(daemon, [=](const auto& status) { return status["blocks"] > released + 4; }));
+  daemon.request_stop();
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "closed"; }));
+  unsigned channels = 0;
+  const auto output = read_wav(dir.path / "out.wav", channels);
+  REQUIRE(channels == 2);
+  CHECK(output.at(2 * config.period_size) == doctest::Approx(0.4f));
+  CHECK(output.at(2 * (held + 2) * config.period_size) == doctest::Approx(0.8f));
+  CHECK(output.at(2 * settled * config.period_size) == doctest::Approx(0.2f));
+  CHECK(output.at(2 * (released + 2) * config.period_size) == doctest::Approx(0.2f));
+}
+
+TEST_CASE("a guarded engine refreshes the library without activating a missing model")
+{
+  TempDir dir;
+  const auto models = dir.path / "models";
+  std::filesystem::create_directories(models);
+  write_file(dir.path / "rig.json", R"({
+    "nodes": [
+      { "id": "in", "type": "nc.input" },
+      { "id": "amp", "type": "nc.nam", "model": "recovered" },
+      { "id": "out", "type": "nc.output" }
+    ],
+    "connections": [ { "from": "in", "to": "amp" }, { "from": "amp", "to": "out" } ]
+  })");
+  Config config;
+  config.backend = BackendKind::Null;
+  config.socket_path = (dir.path / "namchaind.sock").string();
+  config.rigs_root = dir.path.string();
+  config.rig = "rig.json";
+  config.models_root = models.string();
+  config.require_guarded_rig_writes = true;
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["blocks"] > 0; }));
+  const auto before = request(daemon, R"({"method":"rig.get"})");
+  REQUIRE(before["ok"] == true);
+  REQUIRE(before["missing_assets"].size() == 1);
+
+  std::filesystem::copy_file(std::string(NAMCHAIN_TEST_DATA_DIR) + "/A2-Lite.nam", models / "recovered.nam");
+  const auto inventory = request(daemon, R"({"method":"engine.assets","refresh":true})");
+  REQUIRE(inventory["ok"] == true);
+  REQUIRE(inventory["models"].size() == 1);
+  CHECK(inventory["models"][0]["id"] == "recovered");
+  const auto after = request(daemon, R"({"method":"rig.get"})");
+  CHECK(after["load_id"] == before["load_id"]);
+  CHECK(after["seq"] == before["seq"]);
+  CHECK(after["generation"] == before["generation"]);
+  CHECK(after["missing_assets"] == before["missing_assets"]);
+
+  namchain::daemon::Session session;
+  session.id = 87;
+  auto call = [&](const nlohmann::json& command) {
+    return nlohmann::json::parse(daemon.handle_request(command.dump(), session));
+  };
+  const auto run = call({{"method", "engine.hello"}})["engine_run_id"];
+  const auto permit = call({{"method", "rig.live.permit"}, {"if_load", before["load_id"]},
+                            {"if_seq", before["seq"]}, {"ttl_ms", 1000}});
+  REQUIRE_MESSAGE(permit["ok"] == true, permit.dump());
+  const auto select = call({{"method", "rig.load"}, {"rig", "rig.json"}, {"if_load", before["load_id"]},
+                            {"live", {{"permit", permit["permit"]}, {"request", 1u}}}});
+  REQUIRE_MESSAGE(select["status"] == "queued", select.dump());
+  nlohmann::json outcome;
+  REQUIRE(wait_status(daemon, [&](const auto&) {
+    outcome = call({{"method", "rig.live.outcomes"}, {"engine_run_id", run},
+                    {"connection", session.id}, {"request", 1u}});
+    return outcome["ok"] == true && outcome["status"] != "queued";
+  }));
+  REQUIRE_MESSAGE(outcome["status"] == "applied", outcome.dump());
+  const auto recovered = request(daemon, R"({"method":"rig.get"})");
+  CHECK(recovered["missing_assets"].empty());
+  CHECK(recovered["generation"].get<uint64_t>() > before["generation"].get<uint64_t>());
+}
+
+TEST_CASE("guarded mute expires at playback, scopes chains and keeps the bypass latch")
+{
+  TempDir dir;
+  write_file(dir.path / "rig.json", two_chain_document(0.5, 0.5, 0, 1));
+  write_stereo_wav(dir.path / "in.wav", 192000, 0.8f, -0.4f);
+  Config config = file_backend_config(dir, 2, 2);
+  config.rig = (dir.path / "rig.json").string();
+  config.require_guarded_rig_writes = true;
+  config.period_size = 512;
+  config.warm_test_pace_us = 3000;
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["blocks"] >= 5; }));
+
+  namchain::daemon::Session session;
+  session.id = 32;
+  auto call = [&](const nlohmann::json& request) {
+    return nlohmann::json::parse(daemon.handle_request(request.dump(), session));
+  };
+  const auto run = call({{"method", "engine.hello"}})["engine_run_id"];
+  const auto rig = call({{"method", "rig.get"}});
+  CHECK(call({{"method", "engine.panic"}})["error"]["code"] == "unsupported");
+  CHECK(call({{"method", "engine.mute"}, {"mute", true}})["error"]["code"] == "unsupported");
+  auto permit = [&](unsigned ttl) {
+    const auto reply = call({{"method", "rig.live.permit"}, {"if_load", rig["load_id"]},
+                             {"if_seq", rig["seq"]}, {"ttl_ms", ttl}});
+    REQUIRE_MESSAGE(reply["ok"] == true, reply.dump());
+    return reply["permit"];
+  };
+  auto submit = [&](unsigned number, const nlohmann::json& ticket, nlohmann::json command) {
+    command["if_load"] = rig["load_id"];
+    command["live"] = {{"permit", ticket}, {"request", number}};
+    return call(command);
+  };
+  auto outcome = [&](unsigned number) {
+    nlohmann::json reply;
+    REQUIRE(wait_status(daemon, [&](const auto&) {
+      reply = call({{"method", "rig.live.outcomes"}, {"engine_run_id", run},
+                    {"connection", session.id}, {"request", number}});
+      return reply["ok"] == true && reply["status"] != "queued";
+    }));
+    return reply;
+  };
+
+  const auto too_late = submit(1, permit(5), {{"method", "engine.mute"}, {"mute", true}});
+  if (too_late["ok"] == true)
+    CHECK(outcome(1)["status"] == "expired");
+  else
+    CHECK(too_late["error"]["code"] == "expired");
+  CHECK(call({{"method", "engine.status"}})["status"]["mute"] == false);
+
+  const auto previous_permit = permit(500);
+  REQUIRE(submit(2, previous_permit, {{"method", "engine.mute"}, {"chain", "gtr"}, {"mute", true}})["status"] ==
+          "queued");
+  const auto chain = outcome(2);
+  REQUIRE(chain["status"] == "applied");
+  REQUIRE(wait_status(daemon, [&](const auto& status) { return status["blocks"] > chain["block"].get<uint64_t>() + 4; }));
+  CHECK(submit(3, previous_permit, {{"method", "engine.mute"}, {"mute", false}})["error"]["code"] == "conflict");
+
+  REQUIRE(call({{"method", "engine.output_bypass"}, {"on", true}})["ok"] == true);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["output_bypass"]["render_route"] == "dry"; }));
+  REQUIRE(submit(4, permit(500), {{"method", "engine.panic"}})["status"] == "queued");
+  const auto silenced = outcome(4);
+  REQUIRE(silenced["status"] == "applied");
+  CHECK(silenced["previous_mute"] == false);
+  REQUIRE(wait_status(daemon, [&](const auto& status) { return status["blocks"] > silenced["block"].get<uint64_t>() + 4; }));
+  CHECK(call({{"method", "engine.output_bypass"}})["latched"] == true);
+  REQUIRE(submit(5, permit(500), {{"method", "engine.mute"}, {"mute", false}})["status"] == "queued");
+  const auto resumed = outcome(5);
+  REQUIRE(resumed["status"] == "applied");
+  CHECK(resumed["previous_mute"] == true);
+  CHECK(resumed["mute_revision"].get<uint64_t>() > silenced["mute_revision"].get<uint64_t>());
+  const auto replay = submit(4, previous_permit, {{"method", "engine.panic"}});
+  CHECK(replay["block"] == silenced["block"]);
+  CHECK(call({{"method", "engine.status"}})["status"]["mute"] == false);
+  REQUIRE(wait_status(daemon, [&](const auto& status) { return status["blocks"] > resumed["block"].get<uint64_t>() + 4; }));
+  CHECK(call({{"method", "engine.output_bypass"}})["render_route"] == "dry");
+  CHECK(call({{"method", "rig.get"}})["document"] == rig["document"]);
+  REQUIRE(submit(6, permit(500), {{"method", "engine.mute"}, {"mute", true}})["status"] == "queued");
+  const auto measurement = outcome(6);
+  REQUIRE(measurement["status"] == "applied");
+  const nlohmann::json restore{{"method", "engine.mute"}, {"mute", measurement["previous_mute"]},
+                              {"engine_run_id", run}, {"if_mute_revision", measurement["mute_revision"]}};
+  REQUIRE(submit(7, permit(500), restore)["status"] == "queued");
+  REQUIRE(outcome(7)["status"] == "applied");
+  CHECK(submit(7, permit(500), restore)["status"] == "applied");
+  REQUIRE(submit(8, permit(500), {{"method", "engine.mute"}, {"mute", true}})["status"] == "queued");
+  const auto next_measurement = outcome(8);
+  REQUIRE(next_measurement["status"] == "applied");
+  REQUIRE(submit(9, permit(500), {{"method", "engine.panic"}})["status"] == "queued");
+  REQUIRE(outcome(9)["status"] == "applied");
+  auto superseded_restore = restore;
+  superseded_restore["if_mute_revision"] = next_measurement["mute_revision"];
+  CHECK(submit(10, permit(500), superseded_restore)["error"]["code"] == "conflict");
+  CHECK(call({{"method", "engine.status"}})["status"]["mute"] == true);
+  daemon.request_stop();
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "closed"; }));
+
+  unsigned channels = 0;
+  const auto output = read_wav(dir.path / "out.wav", channels);
+  REQUIRE(channels == 2);
+  auto sample_after = [&](const auto& result, unsigned channel) {
+    return output.at(2 * (result.at("block").template get<uint64_t>() + 1) * config.period_size + channel);
+  };
+  CHECK(sample_after(chain, 0) == 0.0f);
+  CHECK(sample_after(chain, 1) == doctest::Approx(-0.2f));
+  CHECK(sample_after(silenced, 0) == 0.0f);
+  CHECK(sample_after(resumed, 0) == doctest::Approx(0.8f));
+}
+
+TEST_CASE("panic supersedes an unclaimed conditional unmute")
+{
+  TempDir dir;
+  write_file(dir.path / "rig.json", kGainHalfRig);
+  write_stereo_wav(dir.path / "in.wav", 48000, 0.8f, -0.4f);
+  Config config = file_backend_config(dir, 2, 2);
+  config.rig = (dir.path / "rig.json").string();
+  config.require_guarded_rig_writes = true;
+  config.period_size = 512;
+  config.warm_test_pace_us = 100000;
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["blocks"] > 0; }));
+
+  namchain::daemon::Session session;
+  session.id = 94;
+  auto call = [&](const nlohmann::json& command) {
+    return nlohmann::json::parse(daemon.handle_request(command.dump(), session));
+  };
+  const auto run = call({{"method", "engine.hello"}})["engine_run_id"];
+  const auto rig = call({{"method", "rig.get"}});
+  auto permit = [&] {
+    const auto reply = call({{"method", "rig.live.permit"}, {"if_load", rig["load_id"]},
+                             {"if_seq", rig["seq"]}, {"ttl_ms", 500}});
+    REQUIRE_MESSAGE(reply["ok"] == true, reply.dump());
+    return reply["permit"];
+  };
+  auto outcome = [&](unsigned number) {
+    nlohmann::json reply;
+    REQUIRE(wait_status(daemon, [&](const auto&) {
+      reply = call({{"method", "rig.live.outcomes"}, {"engine_run_id", run},
+                    {"connection", session.id}, {"request", number}});
+      return reply["ok"] == true && reply["status"] != "queued";
+    }));
+    return reply;
+  };
+
+  const auto old_permit = permit();
+  const auto bench = call({{"method", "engine.mute"}, {"mute", true},
+                           {"live", {{"permit", old_permit}, {"request", 1u}}}});
+  REQUIRE_MESSAGE(bench["status"] == "queued", bench.dump());
+  const auto measured = outcome(1);
+  REQUIRE(measured["status"] == "applied");
+
+  // The file backend is paced between blocks. Stage both requests immediately
+  // after observing the previous block so they contend for one renderer handoff.
+  const auto restore_permit = permit();
+  const auto restore = call({{"method", "engine.mute"}, {"mute", false}, {"engine_run_id", run},
+                             {"if_mute_revision", measured["mute_revision"]},
+                             {"live", {{"permit", restore_permit}, {"request", 2u}}}});
+  REQUIRE_MESSAGE(restore["status"] == "queued", restore.dump());
+  CHECK(call({{"method", "engine.panic"},
+              {"live", {{"permit", old_permit}, {"request", 3u}}}})["error"]["code"] == "conflict");
+  const auto panic = call({{"method", "engine.panic"}, {"live", {{"permit", restore_permit}, {"request", 4u}}}});
+  REQUIRE_MESSAGE(panic["status"] == "queued", panic.dump());
+  CHECK(outcome(2)["status"] == "superseded");
+  const auto silenced = outcome(4);
+  REQUIRE_MESSAGE(silenced["status"] == "applied", silenced.dump());
+  CHECK(silenced["previous_mute"] == true);
+  CHECK(call({{"method", "engine.status"}})["status"]["mute"] == true);
+  daemon.request_stop();
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "closed"; }));
+  unsigned channels = 0;
+  const auto output = read_wav(dir.path / "out.wav", channels);
+  REQUIRE(channels == 2);
+  const auto first_muted_frame = (measured["block"].get<uint64_t>() - 1) * config.period_size;
+  REQUIRE(output.size() > 2 * first_muted_frame);
+  CHECK(std::all_of(output.begin() + 2 * first_muted_frame, output.end(), [](float sample) { return sample == 0; }));
+}
+
+TEST_CASE("pedal tuner hears capture and silences dry without changing the preset or master mute")
+{
+  TempDir dir;
+  write_file(dir.path / "rig.json", kGainHalfRig);
+  constexpr unsigned frames = 96000;
+  std::vector<float> samples(frames * 2, 0.0f);
+  for (unsigned i = 0; i < frames; ++i)
+    samples[i * 2] = 0.6f * std::sin(6.283185307179586 * 440.0 * i / 48000.0);
+  std::string error;
+  REQUIRE_MESSAGE(namchain::save_wav_float32((dir.path / "in.wav").string(), samples.data(),
+                                             frames, 2, 48000.0, error), error);
+  Config config = file_backend_config(dir, 2, 2);
+  config.rig = (dir.path / "rig.json").string();
+  config.require_guarded_rig_writes = true;
+  config.warm_test_pace_us = 1500;
+  namchain::rt_reset_counters();
+  Daemon daemon(config);
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["blocks"] >= 5; }));
+  namchain::daemon::Session session;
+  session.id = 36;
+  auto call = [&](const nlohmann::json& doc) { return nlohmann::json::parse(daemon.handle_request(doc.dump(), session)); };
+  const auto rig = call({{"method", "rig.get"}});
+  const auto run = call({{"method", "engine.hello"}})["engine_run_id"];
+  REQUIRE(call({{"method", "engine.output_bypass"}, {"on", true}})["ok"] == true);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["output_bypass"]["render_route"] == "dry"; }));
+  auto set_tuner = [&](unsigned number, bool on) {
+    const auto permit = call({{"method", "rig.live.permit"}, {"if_load", rig["load_id"]},
+                              {"if_seq", rig["seq"]}, {"ttl_ms", 500}})["permit"];
+    const auto receipt = call({{"method", "engine.tuner"}, {"on", on}, {"muted", true},
+                               {"live", {{"request", number}, {"permit", permit}}}});
+    REQUIRE_MESSAGE(receipt["status"] == "queued", receipt.dump());
+    nlohmann::json result;
+    REQUIRE(wait_status(daemon, [&](const auto&) {
+      result = call({{"method", "rig.live.outcomes"}, {"engine_run_id", run},
+                     {"connection", session.id}, {"request", number}});
+      return result["ok"] == true && result["status"] != "queued";
+    }));
+    REQUIRE_MESSAGE(result["status"] == "applied", result.dump());
+    CHECK_FALSE(result.contains("mute"));
+    CHECK(result["tuner"]["on"] == on);
+    return result["block"].get<uint64_t>();
+  };
+  const auto entered = set_tuner(1, true);
+  REQUIRE(wait_status(daemon, [&](const auto&) {
+    auto result = call({{"method", "engine.tuner"}});
+    const auto& reading = result["tuner"]["reading"];
+    return reading.is_object() && reading["valid"] == true && reading["note"] == "A" && reading["octave"] == 4;
+  }));
+  CHECK(call({{"method", "engine.status"}})["status"]["mute"] == false);
+  CHECK(call({{"method", "engine.output_bypass"}})["render_route"] == "muted");
+  CHECK(call({{"method", "engine.output_bypass"}})["latched"] == true);
+  CHECK(call({{"method", "rig.get"}})["document"] == rig["document"]);
+  const auto tuning_revision = call({{"method", "engine.tuner"}})["tuner"]["revision"];
+  const auto exited = set_tuner(2, false);
+  const auto fresh_permit = call({{"method", "rig.live.permit"}, {"if_load", rig["load_id"]},
+                                 {"if_seq", rig["seq"]}, {"ttl_ms", 500}})["permit"];
+  REQUIRE(fresh_permit.is_number_unsigned());
+  // The tuner panel can still show the old overlay while the permit for the
+  // unchanged rig has already been renewed.
+  const auto stale_switch = call({{"method", "engine.tuner"}, {"on", true}, {"muted", false},
+                                  {"if_tuner_revision", tuning_revision},
+                                  {"live", {{"request", 3u}, {"permit", fresh_permit}}}});
+  CHECK(stale_switch["error"]["code"] == "conflict");
+  CHECK(call({{"method", "engine.tuner"}})["tuner"]["on"] == false);
+  REQUIRE(wait_status(daemon, [=](const auto& status) {
+    return status["blocks"] > exited + 4 && status["output_bypass"]["render_route"] == "dry";
+  }));
+  CHECK_FALSE(call({{"method", "engine.tuner"}})["tuner"].contains("reading"));
+  daemon.request_stop();
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "closed"; }));
+  unsigned channels = 0;
+  const auto output = read_wav(dir.path / "out.wav", channels);
+  REQUIRE(channels == 2);
+  const auto silent_sample = 2 * (entered + 2) * config.period_size;
+  CHECK(output.at(silent_sample) == 0.0f);
+  const auto dry_sample = 2 * (exited + 2) * config.period_size;
+  CHECK(output.at(dry_sample) == doctest::Approx(samples.at(dry_sample)));
+  if (namchain::rt_check_available())
+  {
+    CHECK(namchain::rt_allocation_count() == 0);
+    CHECK(namchain::rt_deallocation_count() == 0);
+  }
+}
+
+TEST_CASE("cross-chain parameter batch: both outputs change at one block or neither changes")
+{
+  TempDir dir;
+  auto document = nlohmann::json::parse(two_chain_document(0.5, 0.5, 0, 1));
+  auto& chains = document["chains"];
+  for (auto& chain : chains)
+    chain["nodes"][1]["ramp_ms"] = 0;
+  chains[1]["nodes"].push_back({{"id", "d"}, {"type", "nc.delay"}, {"samples", 12}, {"max_samples", 24}});
+  chains[1]["connections"][0]["to"] = "d";
+  chains[1]["connections"].push_back({{"from", "d"}, {"to", "g"}});
+  write_file(dir.path / "rig.json", document.dump());
+  write_stereo_wav(dir.path / "in.wav", 48000, 0.5f, 0.5f);
+  Config config = file_backend_config(dir, 2, 2);
+  config.rig = (dir.path / "rig.json").string();
+  config.warm_test_pace_us = 3000;
+  namchain::rt_reset_counters();
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["blocks"] >= 5; }));
+
+  namchain::daemon::Session session;
+  session.id = 1;
+  auto call = [&](const nlohmann::json& request) { return nlohmann::json::parse(daemon.handle_request(request.dump(), session)); };
+  const auto run = call({{"method", "engine.hello"}})["engine_run_id"];
+  auto batch = [&](unsigned number, float gain, unsigned delay) {
+    const auto rig = call({{"method", "rig.get"}});
+    const auto permit = call({{"method", "rig.live.permit"}, {"if_load", rig["load_id"]},
+                              {"if_seq", rig["seq"]}, {"ttl_ms", 1000}});
+    REQUIRE(permit["ok"] == true);
+    const auto staged = call({{"method", "rig.patch"}, {"if_load", rig["load_id"]},
+                              {"live", {{"request", number}, {"gesture", number}, {"sample", 1}, {"begin", true},
+                                        {"permit", permit["permit"]}}},
+                              {"ops", {{{"op", "set_param"}, {"chain", "gtr"}, {"node", "g"},
+                                         {"param", "gain"}, {"value", gain}},
+                                        {{"op", "set_param"}, {"chain", "voc"}, {"node", "d"},
+                                         {"param", "samples"}, {"value", delay}},
+                                        {{"op", "set_param"}, {"chain", "voc"}, {"node", "g"},
+                                         {"param", "gain"}, {"value", gain}}}}});
+    REQUIRE(staged["status"] == "queued");
+    nlohmann::json outcome;
+    REQUIRE(wait_status(daemon, [&](const auto&) {
+      outcome = call({{"method", "rig.live.outcomes"}, {"engine_run_id", run}, {"connection", 1}, {"request", number}});
+      return outcome["ok"] == true && outcome["status"] != "queued";
+    }));
+    return outcome;
+  };
+
+  const auto rejected = batch(1, 0.8f, 48);
+  REQUIRE(rejected["status"] == "target_unavailable");
+  const auto rejected_block = rejected["block"].get<uint64_t>();
+  REQUIRE(wait_status(daemon, [&](const auto& status) { return status["blocks"] > rejected_block + 8; }));
+  const auto accepted = batch(2, 0.25f, 12);
+  REQUIRE(accepted["status"] == "applied");
+  REQUIRE(accepted["changes"].size() == 3);
+  const auto accepted_block = accepted["block"].get<uint64_t>();
+  REQUIRE(wait_status(daemon, [&](const auto& status) { return status["blocks"] > accepted_block + 8; }));
+  daemon.request_stop();
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "closed"; }));
+
+  unsigned channels = 0;
+  const auto output = read_wav(dir.path / "out.wav", channels);
+  REQUIRE(channels == 2);
+  const auto unchanged_end = (rejected_block + 8) * config.period_size;
+  for (uint64_t frame = config.period_size; frame < unchanged_end; ++frame)
+  {
+    CHECK(output.at(frame * channels) == doctest::Approx(0.25f));
+    CHECK(output.at(frame * channels + 1) == doctest::Approx(0.25f));
+  }
+  auto first_changed_frame = [&](unsigned channel) {
+    for (auto frame = unchanged_end; frame < output.size() / channels; ++frame)
+      if (output.at(frame * channels + channel) == doctest::Approx(0.125f))
+        return frame;
+    return uint64_t{0};
+  };
+  const auto left = first_changed_frame(0);
+  REQUIRE(left > 0);
+  CHECK(left % config.period_size == 0);
+  CHECK(first_changed_frame(1) == left);
+  if (namchain::rt_check_available())
+  {
+    CHECK(namchain::rt_allocation_count() == 0);
+    CHECK(namchain::rt_deallocation_count() == 0);
+  }
+}
+
+TEST_CASE("guarded document: a late graph never reaches the file output")
+{
+  bool selection = false;
+  SUBCASE("a late edit to the current graph") {}
+  SUBCASE("a late selection of a different preset") { selection = true; }
+  TempDir dir;
+  write_file(dir.path / "rig.json", kGainHalfRig);
+  write_stereo_wav(dir.path / "in.wav", 48000, 0.5f, 0.5f);
+  Config config = file_backend_config(dir, 2, 2);
+  config.rig = (dir.path / "rig.json").string();
+  config.periods = 100;
+  config.fade_ms = 1;
+  config.warm_test_pace_us = 4000;
+  namchain::rt_reset_counters();
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["blocks"] >= 5; }));
+
+  namchain::daemon::Session session;
+  session.id = 1;
+  auto call = [&](const nlohmann::json& request) {
+    return nlohmann::json::parse(daemon.handle_request(request.dump(), session));
+  };
+  const auto run = call({{"method", "engine.hello"}})["engine_run_id"];
+  auto apply = [&](unsigned number, unsigned ttl, double gain) {
+    const auto rig = call({{"method", "rig.get"}});
+    const auto permit = call({{"method", "rig.live.permit"}, {"if_load", rig["load_id"]},
+                              {"if_seq", rig["seq"]}, {"ttl_ms", ttl}});
+    REQUIRE(permit["ok"] == true);
+    auto document = rig["document"];
+    auto& chain = document["chains"][0];
+    chain["nodes"].push_back({{"id", "boost"}, {"type", "nc.gain"}, {"gain", gain}});
+    chain["connections"] = {{{"from", "in"}, {"to", "g"}}, {{"from", "g"}, {"to", "boost"}},
+                            {{"from", "boost"}, {"to", "out"}}};
+    if (selection)
+      document["name"] = "Next preset";
+    const auto receipt = call({{"method", "rig.apply"}, {"if_load", rig["load_id"]}, {"if_seq", rig["seq"]},
+                               {"document", document}, {"activate", selection},
+                               {"live", {{"request", number}, {"permit", permit["permit"]}}}});
+    REQUIRE_MESSAGE(receipt["status"] == "queued", receipt.dump());
+    nlohmann::json result;
+    REQUIRE(wait_status(daemon, [&](const auto&) {
+      result = call({{"method", "rig.live.outcomes"}, {"engine_run_id", run}, {"connection", 1}, {"request", number}});
+      return result["ok"] == true && result["status"] != "queued";
+    }));
+    return result;
+  };
+
+  const auto late = apply(1, 60, 2);
+  REQUIRE_MESSAGE(late["status"] == "expired", late.dump());
+  REQUIRE(late.contains("block"));
+  const auto old_sound_through = late["block"].get<uint64_t>() + 8;
+  REQUIRE(wait_status(daemon, [&](const auto& status) { return status["blocks"] > old_sound_through; }));
+  const auto applied = apply(2, 1000, 0.5);
+  REQUIRE_MESSAGE(applied["status"] == "applied", applied.dump());
+  const auto settled = applied["block"].get<uint64_t>() + 6;
+  REQUIRE(wait_status(daemon, [&](const auto& status) { return status["blocks"] > settled; }));
+  daemon.request_stop();
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "closed"; }));
+
+  unsigned channels = 0;
+  const auto output = read_wav(dir.path / "out.wav", channels);
+  REQUIRE(channels == 2);
+  for (uint64_t frame = config.period_size; frame < old_sound_through * config.period_size; ++frame)
+    CHECK(output.at(frame * channels) == doctest::Approx(0.25f));
+  CHECK(output.at(settled * config.period_size * channels) == doctest::Approx(0.125f));
+  if (namchain::rt_check_available())
+  {
+    CHECK(namchain::rt_allocation_count() == 0);
+    CHECK(namchain::rt_deallocation_count() == 0);
+  }
+}
+
+TEST_CASE("timed preset selection: Lite adopts before its background promotion")
+{
+  TempDir dir;
+  write_budget_library(dir.path / "models");
+  write_file(dir.path / "cost.json", test_cost_table());
+  write_file(dir.path / "rigs" / "initial.json", kGainHalfRig);
+  write_file(dir.path / "rigs" / "slimmable.json", one_amp_rig("A2"));
+  auto config = budget_config(dir);
+  config.rig = (dir.path / "rigs" / "initial.json").string();
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "running"; }));
+
+  namchain::daemon::Session session;
+  session.id = 1;
+  const auto call = [&](const nlohmann::json& request) {
+    return nlohmann::json::parse(daemon.handle_request(request.dump(), session));
+  };
+  const auto run = call({{"method", "engine.hello"}})["engine_run_id"];
+  const auto initial = call({{"method", "rig.get"}});
+  const auto permit = call({{"method", "rig.live.permit"}, {"if_load", initial["load_id"]},
+                            {"if_seq", initial["seq"]}, {"ttl_ms", 1000}});
+  const auto receipt = call({{"method", "rig.switch"}, {"rig", "slimmable.json"}, {"lite_first", true},
+                             {"if_load", initial["load_id"]},
+                             {"live", {{"request", 1}, {"permit", permit["permit"]}}}});
+  REQUIRE_MESSAGE(receipt["status"] == "queued", receipt.dump());
+  nlohmann::json applied;
+  REQUIRE(wait_status(daemon, [&](const auto&) {
+    applied = call({{"method", "rig.live.outcomes"}, {"engine_run_id", run}, {"connection", 1}, {"request", 1}});
+    return applied["status"] != "queued";
+  }));
+  REQUIRE_MESSAGE(applied["status"] == "applied", applied.dump());
+  CHECK(applied["lite_first"] == true);
+  CHECK(applied["load_id"] != initial["load_id"]);
+  CHECK(applied["generation"].get<uint64_t>() == initial["generation"].get<uint64_t>() + 1);
+  REQUIRE(wait_status(daemon, [&](const auto& status) {
+    return status["catch_up"]["full"] == "published" && status["cost"]["lite_first"] == false;
+  }));
+  const auto promoted = call({{"method", "rig.get"}});
+  CHECK(promoted["load_id"] == applied["load_id"]);
+  CHECK(promoted["generation"].get<uint64_t>() == applied["generation"].get<uint64_t>() + 1);
+}
+
+TEST_CASE("a timed output route expires before a late audio block can take effect")
+{
+  TempDir dir;
+  write_file(dir.path / "half.json", kGainHalfRig);
+  Config config = warm_config(dir, BackendKind::Null);
+  config.warm_cpus.clear();
+  config.rigs_root = dir.path.string();
+  config.rig = (dir.path / "half.json").string();
+  config.period_size = 64;
+  config.periods = 100; // over 130 ms of output conservatively budgeted by this configuration
+  Daemon daemon(config);
+  std::string error;
+  REQUIRE_MESSAGE(daemon.start(error), error);
+  REQUIRE(wait_status(daemon, [](const auto& status) { return status["state"] == "running"; }));
+  const auto base = request(daemon, R"({"method":"engine.output_bypass"})");
+  const nlohmann::json command = {{"method", "engine.output_bypass"}, {"on", true},
+                                  {"deadline_ns", namchain::daemon::monotonic_raw_ns() + 80000000},
+                                  {"engine_run_id", base["engine_run_id"]}, {"if_revision", base["revision"]}};
+  const auto staged = request(daemon, command.dump());
+  REQUIRE_MESSAGE(staged["ok"] == true, staged.dump());
+  REQUIRE(wait_status(daemon, [&](const auto& status) {
+    return status["output_bypass"]["resolved_revision"] == staged["revision"];
+  }));
+  const auto result = request(daemon, R"({"method":"engine.output_bypass"})");
+  CHECK(result["expired"] == true);
+  CHECK(result["active"] == false);
+  CHECK(result["render_route"] == "rig");
+  namchain::daemon::Session hold_owner;
+  hold_owner.id = 22;
+  const nlohmann::json hold = {{"method", "engine.output_bypass"}, {"hold", "expired-press"},
+    {"deadline_ns", namchain::daemon::monotonic_raw_ns() + 80000000},
+    {"engine_run_id", result["engine_run_id"]}, {"if_revision", result["revision"]}};
+  const auto queued = nlohmann::json::parse(daemon.handle_request(hold.dump(), hold_owner));
+  REQUIRE_MESSAGE(queued["ok"] == true, queued.dump());
+  REQUIRE(wait_status(daemon, [&](const auto& status) {
+    return status["output_bypass"]["resolved_revision"] == queued["revision"];
+  }));
+  const auto missed = request(daemon, R"({"method":"engine.output_bypass"})");
+  CHECK(missed["expired"] == true);
+  CHECK(missed["held"] == false);
+  CHECK(missed["render_route"] == "rig");
+}
 
 TEST_CASE("a document is owned by one thread at a time")
 {

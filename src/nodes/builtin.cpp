@@ -188,9 +188,9 @@ void destroy_gain(void* state)
 // behaves, which is a rebuild rather than a ramp.
 const ParamDesc kGainParams[] = {
   {.id = "gain_db", .name = "Gain", .unit = "dB", .default_value = 0.0, .has_min = true, .min = -60.0,
-   .has_max = true, .max = 24.0, .rampable = true},
+   .has_max = true, .max = 24.0, .rampable = true, .live_peer = "gain"},
   {.id = "gain", .name = "Gain (linear)", .default_value = 1.0, .has_min = true, .min = -8.0,
-   .has_max = true, .max = 16.0, .rampable = true, .hidden = true},
+   .has_max = true, .max = 16.0, .rampable = true, .hidden = true, .live_peer = "gain_db"},
   {.id = "ramp_ms", .name = "Ramp", .unit = "ms", .default_value = 5.0, .has_min = true, .min = 0.0,
    .has_max = true, .max = 1000.0},
 };
@@ -773,23 +773,23 @@ void run_biquad(BiquadLane& lane, const float* in, float* out, int frames) noexc
 /// a render-path parameter change can refuse them: a `set_param` must not be able to build a
 /// degenerate filter either.
 bool biquad_coefficients(BiquadMode mode, double freq, double q, double gain_db, double rate,
-                         BiquadCoeffs& out, std::string& error)
+                         BiquadCoeffs& out, std::string* error = nullptr)
 {
   if (!std::isfinite(freq) || !std::isfinite(q) || !std::isfinite(gain_db))
   {
-    error = "freq, q and gain_db must be finite";
+    if (error) *error = "freq, q and gain_db must be finite";
     return false;
   }
   // Reject rather than clamp: an EQ that silently ignores a 30 kHz setting is a bug report about
   // "the EQ does nothing", and one that silently wraps is a bug report about noise.
   if (freq <= 0.0 || freq >= 0.5 * rate)
   {
-    error = "freq " + quoted(freq) + " Hz is outside (0, " + quoted(0.5 * rate) + ") Hz";
+    if (error) *error = "freq " + quoted(freq) + " Hz is outside (0, " + quoted(0.5 * rate) + ") Hz";
     return false;
   }
   if (q <= 0.0)
   {
-    error = "q must be > 0, got " + quoted(q);
+    if (error) *error = "q must be > 0, got " + quoted(q);
     return false;
   }
   // Shelves have no bandwidth, so RBJ parameterises them by slope instead. Using `q` as that slope
@@ -879,7 +879,7 @@ bool biquad_coefficients(BiquadMode mode, double freq, double q, double gain_db,
 
   if (!(a0 != 0.0) || !std::isfinite(a0))
   {
-    error = "the coefficients are degenerate at these settings";
+    if (error) *error = "the coefficients are degenerate at these settings";
     return false;
   }
 
@@ -938,7 +938,7 @@ void* create_biquad(const graph::NodeSpec& spec, const CompileOptions& options, 
 
   BiquadCoeffs coeffs;
   std::string reason;
-  if (!biquad_coefficients(mode, freq, q, gain_db, options.sample_rate, coeffs, reason))
+  if (!biquad_coefficients(mode, freq, q, gain_db, options.sample_rate, coeffs, &reason))
   {
     error = reject(type, reason);
     return nullptr;
@@ -973,15 +973,8 @@ void destroy_biquad(void* state)
   delete static_cast<BiquadState*>(state);
 }
 
-bool set_param_biquad(void* raw, uint32_t param_id, float value) noexcept
+bool update_biquad(uint32_t param_id, float value, double& freq, double& q, double& gain_db) noexcept
 {
-  if (!std::isfinite(value))
-    return false;
-  BiquadState* state = static_cast<BiquadState*>(raw);
-
-  double freq = state->freq;
-  double q = state->q;
-  double gain_db = state->gain_db;
   switch (param_id)
   {
   case kBiquadParamFreq: freq = value; break;
@@ -989,10 +982,29 @@ bool set_param_biquad(void* raw, uint32_t param_id, float value) noexcept
   case kBiquadParamGainDb: gain_db = value; break;
   default: return false;
   }
+  return true;
+}
+
+bool check_params_biquad(const void* raw, std::span<const ParamUpdate> updates) noexcept
+{
+  const auto& state = *static_cast<const BiquadState*>(raw);
+  double freq = state.freq, q = state.q, gain_db = state.gain_db;
+  BiquadCoeffs coeffs;
+  for (const auto& update : updates)
+    if (!update_biquad(update.param, update.value, freq, q, gain_db) ||
+        !biquad_coefficients(state.mode, freq, q, gain_db, state.rate, coeffs))
+      return false;
+  return true;
+}
+
+bool set_param_biquad(void* raw, uint32_t param_id, float value) noexcept
+{
+  auto* state = static_cast<BiquadState*>(raw);
+  double freq = state->freq, q = state->q, gain_db = state->gain_db;
 
   BiquadCoeffs coeffs;
-  std::string reason;
-  if (!biquad_coefficients(state->mode, freq, q, gain_db, state->rate, coeffs, reason))
+  if (!update_biquad(param_id, value, freq, q, gain_db) ||
+      !biquad_coefficients(state->mode, freq, q, gain_db, state->rate, coeffs))
     return false; // out of range: leave the filter exactly as it was rather than jump somewhere else
 
   if (!state->fader.active())
@@ -1171,22 +1183,33 @@ void destroy_delay(void* state)
   delete static_cast<DelayState*>(state);
 }
 
-bool set_param_delay(void* raw, uint32_t param_id, float value) noexcept
+bool delay_target(const DelayState& state, uint32_t param_id, float value, double& samples) noexcept
 {
   if (!std::isfinite(value))
     return false;
-  DelayState* state = static_cast<DelayState*>(raw);
-
-  double samples = 0.0;
   switch (param_id)
   {
   case kDelayParamSamples: samples = std::round(value); break;
-  case kDelayParamMs: samples = std::round(static_cast<double>(value) * state->rate / 1000.0); break;
+  case kDelayParamMs: samples = std::round(static_cast<double>(value) * state.rate / 1000.0); break;
   default: return false;
   }
+  return samples >= 1.0 && samples <= 60.0 * state.rate && samples <= state.capacity;
+}
 
-  std::string reason;
-  if (!delay_in_range(samples, state->rate, reason) || samples > state->capacity)
+bool check_params_delay(const void* raw, std::span<const ParamUpdate> updates) noexcept
+{
+  const auto& state = *static_cast<const DelayState*>(raw);
+  double samples;
+  return std::all_of(updates.begin(), updates.end(), [&](const auto& update) {
+    return delay_target(state, update.param, update.value, samples);
+  });
+}
+
+bool set_param_delay(void* raw, uint32_t param_id, float value) noexcept
+{
+  auto* state = static_cast<DelayState*>(raw);
+  double samples;
+  if (!delay_target(*state, param_id, value, samples))
     return false; // out of range or longer than the line: leave the delay exactly as it was
 
   if (!state->fader.active())
@@ -1321,9 +1344,9 @@ const ParamDesc kDelayParams[] = {
   // position -- interpolating would be a varispeed slide, which is a different effect from a new delay
   // time.
   {.id = "samples", .name = "Delay", .unit = "samples", .has_min = true, .min = 1.0, .step = 1.0,
-   .snap = true, .rampable = true, .one_of = "delay time", .one_of_required = true},
+   .snap = true, .rampable = true, .one_of = "delay time", .one_of_required = true, .live_peer = "ms"},
   {.id = "ms", .name = "Delay", .unit = "ms", .has_min = true, .min = 0.021, .scale = ParamScale::Log,
-   .rampable = true, .one_of = "delay time", .one_of_required = true},
+   .rampable = true, .one_of = "delay time", .one_of_required = true, .live_peer = "samples"},
   // How long *this* node takes to move between two delay times. Not rampable: it is the smoothing
   // time, so changing it is a rebuild, and a rebuild is the only honest way to change it.
   {.id = "ramp_ms", .name = "Ramp", .unit = "ms", .default_value = 5.0, .has_min = true, .min = 0.0,
@@ -1376,10 +1399,11 @@ const NodeType kCabIr{.id = "nc.cab.ir", .name = "Cabinet IR", .category = "cab"
 const NodeType kBiquad{.id = "nc.eq.biquad", .name = "Biquad EQ", .category = "eq", .inputs = 1,
                        .outputs = 1, .create = create_biquad, .destroy = destroy_biquad,
                        .process = process_biquad, .params = kBiquadParams, .param_count = 5,
-                       .set_param = set_param_biquad};
+                       .set_param = set_param_biquad, .check_params = check_params_biquad};
 const NodeType kDelay{.id = "nc.delay", .name = "Delay", .category = "delay", .inputs = 1, .outputs = 1,
                       .create = create_delay, .destroy = destroy_delay, .process = process_delay,
-                      .params = kDelayParams, .param_count = 5, .set_param = set_param_delay};
+                      .params = kDelayParams, .param_count = 5, .set_param = set_param_delay,
+                      .check_params = check_params_delay};
 // A scheduling primitive rather than a pedal: `block_delay` is what breaks a feedback cycle, and a
 // palette should leave it out, which is what the flag is for.
 const NodeType kUnitDelay{"nc.unit_delay", "Unit delay", "utility", 1, 1, nullptr, nullptr,

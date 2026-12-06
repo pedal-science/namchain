@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -52,15 +53,24 @@ public:
   /// named for what actually happened rather than for what it might imply.
   bool push(const T& value) noexcept
   {
+    return push_batch(std::span<const T>(&value, 1));
+  }
+
+  /// Producer side. The consumer sees every entry at once, or none if there is insufficient room.
+  bool push_batch(std::span<const T> values) noexcept
+  {
+    if (values.empty())
+      return true;
     const uint64_t head = head_.load(std::memory_order_relaxed);
     const uint64_t tail = tail_.load(std::memory_order_acquire);
-    if (head - tail >= capacity_)
+    if (values.size() > capacity_ - (head - tail))
     {
       refused_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    buffer_[head & mask_] = value;
-    head_.store(head + 1, std::memory_order_release);
+    for (std::size_t i = 0; i < values.size(); ++i)
+      buffer_[(head + i) & mask_] = values[i];
+    head_.store(head + values.size(), std::memory_order_release);
     return true;
   }
 
@@ -77,6 +87,8 @@ public:
   }
 
   std::size_t capacity() const noexcept { return capacity_; }
+  uint64_t produced() const noexcept { return head_.load(std::memory_order_acquire); }
+  uint64_t consumed() const noexcept { return tail_.load(std::memory_order_acquire); }
 
   std::size_t size() const noexcept
   {

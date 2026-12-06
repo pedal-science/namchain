@@ -314,6 +314,48 @@ nlohmann::json set_gain(double value, const std::string& tag = std::string())
   return request;
 }
 
+nlohmann::json live_permit(Client& client, const nlohmann::json& rig, unsigned ttl_ms = 1000)
+{
+  const auto reply = client.call({{"method", "rig.live.permit"}, {"if_load", rig["load_id"]},
+                                  {"if_seq", rig["seq"]}, {"ttl_ms", ttl_ms}});
+  REQUIRE(reply["ok"] == true);
+  return reply.at("permit");
+}
+
+nlohmann::json live_gain(double value, const nlohmann::json& rig, nlohmann::json live)
+{
+  auto request = set_gain(value);
+  request["if_load"] = rig["load_id"];
+  request["live"] = std::move(live);
+  return request;
+}
+
+nlohmann::json terminal_outcome(Client& observer, const nlohmann::json& hello, unsigned request)
+{
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    const auto outcome = observer.call({{"method", "rig.live.outcomes"}, {"engine_run_id", hello["engine_run_id"]},
+                                       {"connection", hello["connection"]}, {"request", request}});
+    REQUIRE(outcome["ok"] == true);
+    if (outcome["status"] != "queued")
+      return outcome;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  FAIL("live edit never reached a terminal outcome");
+  return nullptr;
+}
+
+double observed_gain(Client& client)
+{
+  const auto snapshot = client.call({{"method", "rig.get"}});
+  for (const auto& node : snapshot["document"]["chains"][0]["nodes"])
+    if (node["id"] == "g")
+      return node.at("gain").get<double>();
+  FAIL("gain node is missing");
+  return 0.0;
+}
+
 } // namespace
 
 TEST_CASE("events: hello names the connection, and a change carries its origin and tag")
@@ -327,7 +369,7 @@ TEST_CASE("events: hello names the connection, and a change carries its origin a
   const auto actor = pedald.hello("pedald");
   CHECK(seen["connection"].get<uint64_t>() > 0);
   CHECK(actor["connection"] != seen["connection"]);
-  for (const char* feature : {"events", "client_name", "op_tag", "if_seq"})
+  for (const char* feature : {"events", "client_name", "op_tag", "if_seq", "if_load", "live_params"})
     CHECK(std::find(seen["features"].begin(), seen["features"].end(), feature) != seen["features"].end());
 
   const auto subscribed = viewer.call({{"method", "engine.subscribe"}});
@@ -354,12 +396,13 @@ TEST_CASE("events: hello names the connection, and a change carries its origin a
   const auto got = viewer.call({{"method", "rig.get"}});
   CHECK(got["seq"] == seq + 1);
 
-  // Applying what is already playing is a fixed point: no seq, no event.
+  // An explicit load starts a new incarnation even when the renderer can reuse the plan.
   const auto same = pedald.call({{"method", "rig.load"}, {"rig", "crunch.json"}});
   REQUIRE(same["ok"] == true);
-  CHECK(same["seq"] == seq + 1);
-  viewer.drain(150);
-  CHECK(viewer.take("rig.replaced").empty());
+  CHECK(same["seq"] == seq + 2);
+  CHECK(same["generation"] == switched["generation"]);
+  CHECK(same["load_id"] != switched["load_id"]);
+  CHECK(viewer.wait_event("rig.replaced")["load_id"] == same["load_id"]);
 }
 
 TEST_CASE("events: a ramped value names the document node it landed on, a macro's included")
@@ -498,6 +541,35 @@ TEST_CASE("events: echo false leaves out a connection's own changes")
   CHECK(heard["values"][0]["origin"]["client"] == "rigpa");
 }
 
+TEST_CASE("events: a large parameter revision stays in a single frame")
+{
+  constexpr int nodes = 257;
+  Running running([](Config& config, const std::filesystem::path& root) {
+    auto document = nlohmann::json::parse(gain_rig("Large patch", 0.5));
+    auto& graph = document["nodes"];
+    for (int i = 1; i < nodes; ++i)
+      graph.push_back({{"id", "gain" + std::to_string(i)}, {"type", "nc.gain"}, {"gain", 0.5}});
+    const auto path = root / "large.json";
+    write_file(path, document.dump());
+    config.rig = path.string();
+  });
+  Client viewer(running.config.socket_path);
+  Client editor(running.config.socket_path);
+  running.wait_running(viewer);
+  REQUIRE(viewer.call({{"method", "engine.subscribe"}, {"events", {"params"}}})["ok"] == true);
+  auto edit = set_gain(0.25);
+  for (int i = 1; i < nodes; ++i)
+    edit["ops"].push_back({{"op", "set_param"}, {"node", "gain" + std::to_string(i)},
+                           {"param", "gain"}, {"value", 0.25}});
+  const auto reply = editor.call(edit);
+  REQUIRE_MESSAGE(reply["ok"] == true, reply.dump());
+  REQUIRE(reply["kind"] == "smooth");
+  const auto frame = viewer.wait_event("rig.params");
+  REQUIRE_FALSE(frame.is_null());
+  CHECK(frame["seq"] == reply["seq"]);
+  CHECK(frame["values"].size() == nodes);
+}
+
 TEST_CASE("events: if_seq refuses a change made against a document that has moved on")
 {
   Running running;
@@ -524,6 +596,757 @@ TEST_CASE("events: if_seq refuses a change made against a document that has move
     if (node["id"] == "g")
       CHECK(node["gain"].get<double>() == doctest::Approx(0.3));
   }
+}
+
+TEST_CASE("events: zero coalescing interval preserves every parameter revision")
+{
+  Running running;
+  Client writer(running.config.socket_path);
+  Client follower(running.config.socket_path);
+  running.wait_running(writer);
+  REQUIRE(follower.call({{"method", "engine.subscribe"}, {"events", {"params"}},
+                         {"min_interval_ms", 0}})["ok"] == true);
+  writer.send({{"id", "one"}, {"method", "rig.patch"}, {"ops", set_gain(0.3)["ops"]}});
+  writer.send({{"id", "two"}, {"method", "rig.patch"}, {"ops", set_gain(0.7)["ops"]}});
+  const auto first = follower.wait_event("rig.params");
+  const auto second = follower.wait_event("rig.params");
+  REQUIRE(first["values"].size() == 1);
+  REQUIRE(second["values"].size() == 1);
+  CHECK(first["values"][0]["value"].get<double>() == doctest::Approx(0.3));
+  CHECK(second["values"][0]["value"].get<double>() == doctest::Approx(0.7));
+  CHECK(second["seq"] == first["seq"].get<uint64_t>() + 1);
+}
+
+TEST_CASE("events: a load scope survives edits and rejects returning-rig replay")
+{
+  Running running;
+  Client viewer(running.config.socket_path);
+  Client pedal(running.config.socket_path);
+  running.wait_running(viewer);
+  const auto initial = viewer.call({{"method", "rig.get"}});
+  REQUIRE(initial["load_id"].is_string());
+  const auto scope = initial["load_id"];
+  REQUIRE(viewer.call({{"method", "engine.subscribe"}, {"events", {"params"}}})["load_id"] == scope);
+
+  auto edit = set_gain(0.3);
+  edit["if_load"] = scope;
+  CHECK(pedal.call(edit)["load_id"] == scope);
+  CHECK(viewer.wait_event("rig.params")["load_id"] == scope);
+  REQUIRE(pedal.call({{"method", "rig.load"}, {"rig", "crunch.json"}, {"if_load", scope}})["ok"] == true);
+  const auto clean_again = pedal.call({{"method", "rig.load"}, {"rig", "clean.json"}});
+  REQUIRE(clean_again["ok"] == true);
+  CHECK(clean_again["load_id"] != scope);
+
+  const auto rejected = pedal.call(edit);
+  REQUIRE(rejected["ok"] == false);
+  CHECK(rejected["error"]["code"] == "stale_load");
+  const auto current = viewer.call({{"method", "rig.get"}});
+  CHECK(current["seq"] == clean_again["seq"]);
+  CHECK(current["load_id"] == clean_again["load_id"]);
+  edit["if_load"] = current["load_id"];
+  CHECK(pedal.call(edit)["ok"] == true);
+}
+
+TEST_CASE("events: an explicit in-memory activation gets a fresh load even for the same rig")
+{
+  Running running;
+  Client viewer(running.config.socket_path);
+  Client pedal(running.config.socket_path);
+  running.wait_running(viewer);
+  const auto initial = viewer.call({{"method", "rig.get"}});
+  const auto old_load = initial.at("load_id");
+  REQUIRE(viewer.call({{"method", "engine.subscribe"}, {"events", {"rig"}}})["ok"] == true);
+
+  const auto loaded = pedal.call({{"method", "rig.apply"}, {"activate", true},
+                                  {"document", initial.at("document")}, {"if_load", old_load}});
+  REQUIRE(loaded["ok"] == true);
+  CHECK(loaded["load_id"] != old_load);
+  const auto event = viewer.wait_event("rig.replaced");
+  CHECK(event["load_id"] == loaded["load_id"]);
+  CHECK(event["why"] == "load");
+
+  auto stale = set_gain(0.3);
+  stale["if_load"] = old_load;
+  CHECK(pedal.call(stale)["error"]["code"] == "stale_load");
+}
+
+TEST_CASE("events: a load scope from a previous engine run is refused")
+{
+  nlohmann::json old_scope;
+  nlohmann::json old_run;
+  {
+    Running running;
+    Client client(running.config.socket_path);
+    running.wait_running(client);
+    old_run = client.hello("rigpa")["engine_run_id"];
+    old_scope = client.call({{"method", "rig.get"}})["load_id"];
+    REQUIRE(old_scope.is_string());
+  }
+  Running restarted;
+  Client client(restarted.config.socket_path);
+  restarted.wait_running(client);
+  auto edit = set_gain(0.75);
+  edit["if_load"] = old_scope;
+  CHECK(client.call(edit)["error"]["code"] == "stale_load");
+  CHECK(client.call({{"method", "rig.live.outcomes"}, {"engine_run_id", old_run}, {"after", 0}})["error"]["code"]
+        == "stale_run");
+}
+
+TEST_CASE("live handoff: the pending edit stays out of the snapshot until an exact applied outcome")
+{
+  Running running([](Config& config, const std::filesystem::path&) { config.warm_test_pace_us = 300000; });
+  Client app(running.config.socket_path);
+  Client viewer(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("ljoss");
+  REQUIRE(app.call({{"method", "engine.subscribe"}, {"events", {"outcomes"}}, {"echo", false}})["ok"] == true);
+  REQUIRE(viewer.call({{"method", "engine.subscribe"}, {"events", {"params"}}})["ok"] == true);
+  const auto rig = app.call({{"method", "rig.get"}});
+  const auto permit = live_permit(app, rig);
+  auto edit = live_gain(0.7, rig, {{"request", 1}, {"permit", permit}, {"gesture", 1}, {"sample", 1}, {"begin", true}});
+  const auto queued = app.call(edit);
+  REQUIRE(queued["status"] == "queued");
+  CHECK_FALSE(queued.contains("change"));
+  CHECK(observed_gain(viewer) == doctest::Approx(0.5));
+  const auto before_apply = viewer.call({{"method", "rig.get"}, {"checkpoint", true}});
+  REQUIRE(before_apply["ok"] == true);
+  CHECK(before_apply["seq"] == rig["seq"]);
+
+  const auto applied = terminal_outcome(viewer, hello, 1);
+  REQUIRE(applied["status"] == "applied");
+  CHECK(applied["block"].get<uint64_t>() > 0);
+  CHECK(applied["load_id"] == rig["load_id"]);
+  CHECK(applied["class"] == "edit");
+  CHECK(applied["change"]["value"].get<double>() == doctest::Approx(0.7));
+  CHECK(applied["change"]["seq"] == rig["seq"].get<uint64_t>() + 1);
+  const auto push = app.wait_event("rig.live.outcome");
+  REQUIRE_FALSE(push.is_null());
+  CHECK(push["cursor"] == applied["cursor"]);
+  CHECK(push["change"] == applied["change"]);
+  CHECK(viewer.call({{"method", "rig.get"}})["outcome_cursor"] == applied["cursor"]);
+  CHECK(observed_gain(viewer) == doctest::Approx(0.7));
+  const auto checkpoint = viewer.call({{"method", "rig.get"}, {"checkpoint", true}});
+  REQUIRE(checkpoint["ok"] == true);
+  CHECK(checkpoint["seq"] == applied["change"]["seq"]);
+  CHECK(checkpoint["load_id"] == applied["load_id"]);
+  const auto event = viewer.wait_event("rig.params");
+  REQUIRE_FALSE(event.is_null());
+  REQUIRE(event["values"].size() == 1);
+  CHECK(event["values"][0]["origin"]["class"] == "edit");
+
+  edit["ops"][0]["value"] = 0.1;
+  const auto duplicate = app.call(edit);
+  CHECK(duplicate["cursor"] == applied["cursor"]);
+  CHECK(duplicate["change"] == applied["change"]);
+  const auto feed = viewer.call({{"method", "rig.live.outcomes"}, {"engine_run_id", hello["engine_run_id"]},
+                                {"after", 0}});
+  REQUIRE(feed["results"].size() == 1);
+  CHECK(feed["results"][0]["cursor"] == applied["cursor"]);
+  CHECK(observed_gain(viewer) == doctest::Approx(0.7));
+
+  // The same app starts a deliberate second gesture before its live permit is renewed.
+  edit["live"].update({{"request", 2}, {"gesture", 2}});
+  REQUIRE(app.call(edit)["status"] == "queued");
+  CHECK(terminal_outcome(viewer, hello, 2)["status"] == "applied");
+  CHECK(observed_gain(viewer) == doctest::Approx(0.1));
+}
+
+TEST_CASE("live handoff: expression takes over a staged app sample and fences its remaining gesture")
+{
+  Running running([](Config& config, const std::filesystem::path&) { config.warm_test_pace_us = 300000; });
+  Client app(running.config.socket_path);
+  Client pedal(running.config.socket_path);
+  running.wait_running(app);
+  const auto app_hello = app.hello("ljoss");
+  const auto pedal_hello = pedal.hello("pedald");
+  const auto rig = app.call({{"method", "rig.get"}});
+  const auto permit = live_permit(app, rig);
+  const auto app_edit =
+    live_gain(0.7, rig, {{"request", 1}, {"permit", permit}, {"gesture", 1}, {"sample", 1}, {"begin", true}});
+  REQUIRE(app.call(app_edit)["status"] == "queued");
+  REQUIRE(pedal.call(live_gain(0.2, rig, {{"request", 1}, {"physical", true}}))["status"] == "queued");
+  const auto superseded = terminal_outcome(pedal, app_hello, 1);
+  CHECK(superseded["status"] == "superseded");
+  CHECK_FALSE(superseded.contains("change"));
+  const auto moved = terminal_outcome(app, pedal_hello, 1);
+  REQUIRE(moved["status"] == "applied");
+  CHECK(moved["block"] == superseded["block"]);
+  CHECK(moved["class"] == "performance");
+  CHECK(observed_gain(app) == doctest::Approx(0.2));
+
+  auto late = app_edit;
+  late["live"].update({{"request", 2}, {"sample", 2}, {"begin", false}});
+  CHECK(app.call(late)["error"]["code"] == "superseded");
+  late["live"].update({{"request", 3}, {"gesture", 2}, {"sample", 1}, {"begin", true}});
+  CHECK(app.call(late)["error"]["code"] == "superseded");
+  const auto confirmed = app.call({{"method", "rig.get"}});
+  late["live"].update({{"request", 4}, {"permit", live_permit(app, confirmed)}});
+  REQUIRE(app.call(late)["status"] == "queued");
+  CHECK(terminal_outcome(pedal, app_hello, 4)["status"] == "applied");
+  CHECK(observed_gain(app) == doctest::Approx(0.7));
+}
+
+TEST_CASE("retained edit feed: exact updates survive a lost consumer without blocking physical control")
+{
+  Running running([](Config& config, const std::filesystem::path&) { config.retain_edit_outcomes = true; });
+  Client app(running.config.socket_path);
+  Client pedal(running.config.socket_path);
+  running.wait_running(app);
+  const auto app_hello = app.hello("ljoss");
+  const auto pedal_hello = pedal.hello("pedald");
+  const auto run = app_hello["engine_run_id"];
+  const auto load = app.call({{"method", "rig.get"}});
+  const auto binding = pedal.call({{"method", "rig.edit.bind"}, {"engine_run_id", run},
+                                   {"if_load", load["load_id"]}, {"seq", load["seq"]}, {"preset_id", "first"}});
+  REQUIRE(binding["ok"] == true);
+  CHECK(pedal.call({{"method", "rig.get"}})["edit_feed"]["preset_id"] == "first");
+  auto edit = live_gain(0.7, load, {{"request", 1}, {"permit", live_permit(app, load)},
+                                   {"gesture", 1}, {"sample", 1}, {"begin", true}});
+  for (unsigned request = 1; request <= 64; ++request)
+  {
+    if (request % 8 == 1)
+      edit["live"]["permit"] = live_permit(app, app.call({{"method", "rig.get"}}));
+    edit["live"].update({{"request", request}, {"sample", request}, {"begin", request == 1}});
+    REQUIRE(app.call(edit)["status"] == "queued");
+    const auto result = terminal_outcome(app, app_hello, request);
+    REQUIRE(result["status"] == "applied");
+    CHECK(result["change"]["edit_position"] == request);
+  }
+  edit["live"].update({{"request", 65}, {"sample", 65}});
+  CHECK(app.call(edit)["error"]["code"] == "busy");
+
+  // The current sound moves on, and the ordinary outcome ring can evict the original edit.
+  for (unsigned request = 1; request <= 257; ++request)
+  {
+    REQUIRE(pedal.call(live_gain(0.2, load, {{"request", request}, {"physical", true}}))["status"] == "queued");
+    if (request % 16 == 0 || request == 257)
+      REQUIRE(terminal_outcome(app, pedal_hello, request)["status"] == "applied");
+  }
+  CHECK(observed_gain(app) == doctest::Approx(0.2));
+  CHECK(app.call({{"method", "rig.live.outcomes"}, {"engine_run_id", run}, {"connection", app_hello["connection"]},
+                  {"request", 1}})["error"]["code"] == "outcome_unknown");
+  Client recovered(running.config.socket_path);
+  const auto read = nlohmann::json{{"method", "rig.edit.read"}, {"engine_run_id", run}};
+  const auto first = recovered.call(read);
+  REQUIRE(first["records"].size() == 8);
+  CHECK(first["head"] == 64);
+  CHECK(first["through"] == 8);
+  const auto record = first["records"][0];
+  CHECK(record["position"] == 1);
+  CHECK(record["request"] == 1);
+  CHECK(record["connection"] == app_hello["connection"]);
+  CHECK(record["load_id"] == load["load_id"]);
+  CHECK(record["preset_id"] == "first");
+  CHECK(record["graph_revision"] == binding["graph_revision"]);
+  CHECK(record["change"]["origin"]["gesture"] == 1);
+  CHECK(record["change"]["node_type"] == "nc.gain");
+  CHECK(record["change"]["value"].get<double>() == doctest::Approx(0.7));
+  CHECK(recovered.call(read)["records"] == first["records"]);
+
+  auto ack = nlohmann::json{{"method", "rig.edit.ack"}, {"engine_run_id", "earlier"}, {"through", 8}};
+  CHECK(recovered.call(ack)["error"]["code"] == "stale_run");
+  ack.update({{"engine_run_id", run}, {"through", 65}});
+  CHECK(recovered.call(ack)["error"]["code"] == "outcome_gap");
+  ack["through"] = 8;
+  CHECK(recovered.call(ack)["acknowledged"] == 8);
+  CHECK(recovered.call(ack)["acknowledged"] == 8);
+  CHECK(recovered.call(read)["records"][0]["position"] == 9);
+  auto already_acked = read;
+  already_acked["after"] = 7;
+  CHECK(recovered.call(already_acked)["error"]["code"] == "outcome_gap");
+
+  const auto reload = recovered.call({{"method", "rig.load"}, {"rig", "clean.json"}});
+  REQUIRE(reload["ok"] == true);
+  CHECK(reload["load_id"] != load["load_id"]);
+  const auto current = recovered.call({{"method", "rig.get"}});
+  CHECK_FALSE(current["edit_feed"].contains("preset_id"));
+  edit = live_gain(0.8, current, {{"request", 66}, {"permit", live_permit(app, current)},
+                                 {"gesture", 2}, {"sample", 1}, {"begin", true}});
+  CHECK(app.call(edit)["error"]["code"] == "busy");
+  REQUIRE(recovered.call({{"method", "rig.edit.bind"}, {"engine_run_id", run},
+                          {"if_load", current["load_id"]}, {"seq", current["seq"]},
+                          {"preset_id", "second"}})["ok"] == true);
+  edit["live"]["request"] = 67;
+  REQUIRE(app.call(edit)["status"] == "queued");
+  REQUIRE(terminal_outcome(app, app_hello, 67)["status"] == "applied");
+  auto tail = read;
+  tail["after"] = 64;
+  const auto rebound = recovered.call(tail)["records"][0];
+  CHECK(rebound["position"] == 65);
+  CHECK(rebound["load_id"] == reload["load_id"]);
+  CHECK(rebound["preset_id"] == "second");
+}
+
+nlohmann::json guarded_document(Client& app, const nlohmann::json& rig, unsigned request, unsigned ttl = 1000)
+{
+  auto candidate = rig["document"];
+  auto& chain = candidate["chains"][0];
+  chain["nodes"].push_back({{"id", "boost"}, {"type", "nc.gain"}, {"gain", 2.0}});
+  chain["connections"] = {{{"from", "in"}, {"to", "g"}}, {{"from", "g"}, {"to", "boost"}},
+                          {{"from", "boost"}, {"to", "out"}}};
+  return {{"method", "rig.apply"}, {"document", candidate}, {"if_load", rig["load_id"]}, {"if_seq", rig["seq"]},
+          {"live", {{"request", request}, {"permit", live_permit(app, rig, ttl)}}}};
+}
+
+TEST_CASE("guarded document: physical motion invalidates a compile and a fresh edit can adopt")
+{
+  bool retain = false;
+  SUBCASE("a document edit without retention") {}
+  SUBCASE("a document edit with retention") { retain = true; }
+  Running running([&](Config& config, const std::filesystem::path&) {
+    config.test_live_compile_ms = 120;
+    config.retain_edit_outcomes = retain;
+  });
+  Client app(running.config.socket_path), pedal(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("ljoss");
+  const auto local = pedal.hello("pedald");
+  CHECK(std::count(hello["features"].begin(), hello["features"].end(), "live_documents") == 1);
+  REQUIRE(app.call({{"method", "engine.subscribe"}, {"events", {"rig", "outcomes"}}, {"echo", false}})["ok"] == true);
+  const auto base = pedal.call({{"method", "rig.get"}});
+  if (retain)
+    REQUIRE(pedal.call({{"method", "rig.edit.bind"}, {"engine_run_id", hello["engine_run_id"]},
+                       {"if_load", base["load_id"]}, {"seq", base["seq"]}, {"preset_id", "preset"}})["ok"] == true);
+  auto first = guarded_document(app, base, 1);
+  REQUIRE(app.call(first)["status"] == "queued");
+  CHECK(app.call(first)["status"] == "queued");
+  REQUIRE(pedal.call(live_gain(0.2, base, {{"request", 1}, {"physical", true}}))["status"] == "queued");
+  const auto moved = terminal_outcome(pedal, local, 1);
+  REQUIRE(moved["status"] == "applied");
+  CHECK(terminal_outcome(pedal, hello, 1)["status"] == "superseded");
+  auto current = pedal.call({{"method", "rig.get"}});
+  REQUIRE(current["document"]["chains"][0]["nodes"].size() == 3);
+  CHECK(observed_gain(pedal) == doctest::Approx(0.2));
+  if (retain)
+    CHECK(current["edit_feed"]["head"] == 0);
+
+  // The new intent must use a permit for its own document revision. The old permit is
+  // still within its lifetime but cannot authorize publication of a different snapshot.
+  auto fresh = guarded_document(app, current, 2);
+  const auto fresh_permit = fresh["live"]["permit"];
+  fresh["live"]["permit"] = first["live"]["permit"];
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  nlohmann::json refused;
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    refused = app.call(fresh);
+    if (refused["error"]["code"] != "busy")
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(refused["error"]["code"] == "conflict");
+  fresh["live"]["permit"] = fresh_permit;
+  REQUIRE(app.call(fresh)["status"] == "queued");
+  CHECK(pedal.call({{"method", "rig.get"}})["seq"] == current["seq"]);
+  const auto applied = terminal_outcome(pedal, hello, 2);
+  REQUIRE_MESSAGE(applied["status"] == "applied", applied.dump());
+  CHECK(applied["seq"].get<uint64_t>() == current["seq"].get<uint64_t>() + 1);
+  CHECK(applied["load_id"] == current["load_id"]);
+  CHECK(applied["block"].get<uint64_t>() > moved["block"].get<uint64_t>());
+  const auto event = app.wait_event("rig.replaced");
+  REQUIRE(!event.is_null());
+  CHECK(event["seq"] == applied["seq"]);
+  CHECK(event["origin"]["class"] == "edit");
+  CHECK(event["document"]["chains"][0]["nodes"].size() == 4);
+  CHECK(app.call(fresh)["cursor"] == applied["cursor"]);
+  if (retain)
+  {
+    const auto feed = pedal.call({{"method", "rig.edit.read"}, {"engine_run_id", hello["engine_run_id"]}});
+    REQUIRE(feed["records"].size() == 1);
+    const auto& record = feed["records"][0];
+    CHECK(record["position"] == event["edit_position"]);
+    CHECK(record["position"] == applied["edit_position"]);
+    CHECK(record["document_edit"]["before"] == current["document"]);
+    CHECK(record["document_edit"]["after"] == event["document"]);
+  }
+}
+
+TEST_CASE("guarded document: expiry and load changes discard prepared effects")
+{
+  unsigned ttl = 50;
+  unsigned compile_ms = 0;
+  unsigned periods = 100;
+  bool switch_load = false;
+  bool reached_render = true;
+  SUBCASE("the output buffer cannot deliver it before expiry") {}
+  SUBCASE("compilation outlives its permit") { compile_ms = 150; periods = 4; reached_render = false; }
+  SUBCASE("another preset is selected during compilation")
+  {
+    compile_ms = 150;
+    periods = 4;
+    ttl = 1000;
+    switch_load = true;
+    reached_render = false;
+  }
+  Running running([&](Config& config, const std::filesystem::path&) {
+    config.test_live_compile_ms = compile_ms;
+    config.periods = periods;
+  });
+  Client app(running.config.socket_path), pedal(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("ljoss");
+  const auto base = app.call({{"method", "rig.get"}});
+  REQUIRE(app.call(guarded_document(app, base, 1, ttl))["status"] == "queued");
+  if (switch_load)
+    REQUIRE(pedal.call({{"method", "rig.load"}, {"rig", "crunch.json"}})["ok"] == true);
+  const auto missed = terminal_outcome(pedal, hello, 1);
+  CHECK(missed["status"] == (switch_load ? "stale_load" : "expired"));
+  CHECK(missed.contains("block") == reached_render);
+  const auto after = pedal.call({{"method", "rig.get"}});
+  CHECK(after["document"]["chains"][0]["nodes"].size() == 3);
+  CHECK(observed_gain(pedal) == doctest::Approx(switch_load ? 0.25 : 0.5));
+}
+
+TEST_CASE("timed preset selection: a cold load has a renderer outcome")
+{
+  bool expire = false;
+  bool cancel = false;
+  SUBCASE("the new load adopts") {}
+  SUBCASE("preparation expires without changing the live load") { expire = true; }
+  SUBCASE("the service invalidates the selection before adoption") { cancel = true; }
+  Running running([](Config& config, const std::filesystem::path&) { config.test_live_compile_ms = 140; });
+  Client app(running.config.socket_path), observer(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("pedald");
+  REQUIRE(observer.call({{"method", "engine.subscribe"}, {"events", {"rig"}}})["ok"] == true);
+  const auto base = app.call({{"method", "rig.get"}});
+  const auto permit = live_permit(app, base, expire ? 50 : 1000);
+  const nlohmann::json request{{"method", "rig.switch"}, {"rig", "crunch.json"}, {"if_load", base["load_id"]},
+                              {"live", {{"request", 1}, {"permit", permit}}}, {"tag", "footswitch:next"}};
+  auto late_trigger = request;
+  late_trigger["live"]["deadline_ns"] = namchain::daemon::monotonic_raw_ns();
+  CHECK(app.call(late_trigger)["error"]["code"] == "expired");
+  const auto receipt = app.call(request);
+  REQUIRE_MESSAGE(receipt["status"] == "queued", receipt.dump());
+  CHECK(receipt["stage"] == "preparing");
+  CHECK(observer.call({{"method", "rig.get"}})["load_id"] == base["load_id"]);
+  if (cancel)
+  {
+    const auto reply = observer.call({{"method", "rig.live.cancel_selection"}, {"engine_run_id", hello["engine_run_id"]},
+                                      {"connection", hello["connection"]}, {"request", 1}});
+    CHECK(reply["status"] == "superseded");
+  }
+  const auto result = terminal_outcome(observer, hello, 1);
+  REQUIRE_MESSAGE(result["status"] == (cancel ? "superseded" : expire ? "expired" : "applied"), result.dump());
+  CHECK(app.call(request)["cursor"] == result["cursor"]);
+  if (expire || cancel)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(observer.call({{"method", "rig.get"}})["load_id"] == base["load_id"]);
+    CHECK(observed_gain(observer) == doctest::Approx(0.5));
+    return;
+  }
+  CHECK(result["switched"] == "cold");
+  CHECK(result["load_id"] != base["load_id"]);
+  CHECK(result.contains("block"));
+  CHECK(observed_gain(observer) == doctest::Approx(0.25));
+  const auto event = observer.wait_event("rig.replaced");
+  CHECK(event["load_id"] == result["load_id"]);
+  CHECK(event["origin"]["tag"] == "footswitch:next");
+  CHECK(app.call(live_gain(0.1, base, {{"request", 2}, {"physical", true}}))["error"]["code"] == "stale_load");
+}
+
+TEST_CASE("timed preset selection: a warm handover respects the playback window")
+{
+  bool expire = false;
+  SUBCASE("warm adoption uses the existing content") {}
+  SUBCASE("insufficient playback time leaves the warm content inaudible") { expire = true; }
+  Running running([&](Config& config, const std::filesystem::path&) {
+    config.warm_cpus = {0};
+    config.warm_priority = 0;
+    if (expire)
+      config.periods = 100;
+  });
+  Client app(running.config.socket_path), observer(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("pedald");
+  REQUIRE(observer.call({{"method", "engine.subscribe"}, {"events", {"rig"}}})["ok"] == true);
+  REQUIRE(app.call({{"method", "rig.warm"}, {"rig", "crunch.json"}})["ok"] == true);
+  nlohmann::json warm;
+  const auto deadline = std::chrono::steady_clock::now() + kWaitBudget;
+  while (warm.is_null() && std::chrono::steady_clock::now() < deadline)
+  {
+    const auto status = app.call({{"method", "engine.status"}});
+    for (const auto& entry : status["status"]["warm"]["set"])
+      if (entry["state"] == "warm" && entry["warm_blocks"].get<uint64_t>() > 0)
+        warm = entry;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  REQUIRE_FALSE(warm.is_null());
+  const auto base = app.call({{"method", "rig.get"}});
+  const auto ttl = expire ? 50 : 1000;
+  const auto receipt = app.call({{"method", "rig.switch"}, {"rig", "crunch.json"}, {"if_load", base["load_id"]},
+                                 {"live", {{"request", 1}, {"permit", live_permit(app, base, ttl)}}}});
+  REQUIRE_MESSAGE(receipt["stage"] == "renderer", receipt.dump());
+  const auto result = terminal_outcome(observer, hello, 1);
+  REQUIRE_MESSAGE(result["status"] == (expire ? "expired" : "applied"), result.dump());
+  if (expire)
+  {
+    CHECK(observer.call({{"method", "rig.get"}})["load_id"] == base["load_id"]);
+    CHECK(observed_gain(observer) == doctest::Approx(0.5));
+    return;
+  }
+  CHECK(result["switched"] == "warm");
+  CHECK(result["generation"] == warm["generation"]);
+  CHECK(result["load_id"] != base["load_id"]);
+  const auto event = observer.wait_event("rig.replaced");
+  CHECK(event["load_id"] == result["load_id"]);
+  CHECK(event["origin"]["client"] == "pedald");
+  CHECK(observed_gain(observer) == doctest::Approx(0.25));
+}
+
+TEST_CASE("guarded document: physical input can supersede a renderer handoff")
+{
+  Running running([](Config& config, const std::filesystem::path&) { config.warm_test_pace_us = 300000; });
+  Client app(running.config.socket_path), pedal(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("ljoss");
+  const auto local = pedal.hello("pedald");
+  const auto base = app.call({{"method", "rig.get"}});
+  REQUIRE(app.call(guarded_document(app, base, 1))["status"] == "queued");
+  const auto lookup = nlohmann::json{{"method", "rig.live.outcomes"}, {"engine_run_id", hello["engine_run_id"]},
+                                    {"connection", hello["connection"]}, {"request", 1}};
+  nlohmann::json status;
+  const auto boundary = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+  do
+  {
+    status = pedal.call(lookup);
+    if (status["stage"] == "renderer")
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  } while (std::chrono::steady_clock::now() < boundary);
+  REQUIRE_MESSAGE(status["stage"] == "renderer", status.dump());
+  REQUIRE(pedal.call(live_gain(0.2, base, {{"request", 1}, {"physical", true}}))["status"] == "queued");
+  const auto moved = terminal_outcome(app, local, 1);
+  const auto cancelled = terminal_outcome(pedal, hello, 1);
+  CHECK(moved["status"] == "applied");
+  CHECK(cancelled["status"] == "superseded");
+  CHECK(moved["block"] == cancelled["block"]);
+  CHECK(observed_gain(pedal) == doctest::Approx(0.2));
+}
+
+TEST_CASE("guarded parameter batch: whole adoption, render rejection and physical takeover")
+{
+  Running running([](Config& config, const std::filesystem::path& root) {
+    config.warm_test_pace_us = 240000;
+    config.retain_edit_outcomes = true;
+    auto document = nlohmann::json::parse(gain_rig("Clean", 0.5));
+    document["nodes"].push_back({{"id", "d"}, {"type", "nc.delay"}, {"samples", 12}, {"max_samples", 24}});
+    document["connections"] = {{{"from", "in"}, {"to", "g"}}, {{"from", "g"}, {"to", "d"}},
+                               {{"from", "d"}, {"to", "out"}}};
+    write_file(root / "clean.json", document.dump());
+  });
+  Client app(running.config.socket_path), local(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("ljoss");
+  const auto local_hello = local.hello("pedald");
+  auto rig = app.call({{"method", "rig.get"}});
+  const auto run = hello["engine_run_id"];
+  const auto bind = local.call({{"method", "rig.edit.bind"}, {"engine_run_id", run},
+                               {"if_load", rig["load_id"]}, {"seq", rig["seq"]}, {"preset_id", "test"}});
+  REQUIRE(bind["ok"] == true);
+  auto batch = [&](unsigned request, double gain, int samples) {
+    rig = app.call({{"method", "rig.get"}});
+    auto patch = live_gain(gain, rig, {{"request", request}, {"permit", live_permit(app, rig)},
+                                      {"gesture", request}, {"sample", 1}, {"begin", true}});
+    patch["ops"].push_back({{"op", "set_param"}, {"node", "d"}, {"param", "samples"}, {"value", samples}});
+    return patch;
+  };
+  REQUIRE(app.call(batch(1, 0.8, 48))["status"] == "queued");
+  const auto rejected = terminal_outcome(local, hello, 1);
+  CHECK(rejected["status"] == "target_unavailable");
+  CHECK_FALSE(rejected.contains("changes"));
+  CHECK(observed_gain(app) == doctest::Approx(0.5));
+
+  auto staged = batch(2, 0.8, 23);
+  REQUIRE(app.call(staged)["status"] == "queued");
+  auto physical = live_gain(0.2, rig, {{"request", 1}, {"physical", true}});
+  // dB and linear gain address the same rendered control.
+  physical["ops"][0].update({{"param", "gain_db"}, {"value", -3}});
+  REQUIRE(local.call(physical)["status"] == "queued");
+  CHECK(terminal_outcome(local, hello, 2)["status"] == "superseded");
+  REQUIRE(terminal_outcome(app, local_hello, 1)["status"] == "applied");
+  auto after_takeover = app.call({{"method", "rig.get"}});
+  CHECK(after_takeover["edit_feed"]["head"] == 0);
+  const auto nodes = after_takeover["document"]["chains"][0]["nodes"];
+  REQUIRE(nodes.size() == 4);
+  for (auto node : nodes)
+  {
+    if (node["id"] == "d") CHECK(node["samples"] == 12);
+    if (node["id"] == "g")
+    {
+      CHECK(node["gain_db"] == -3);
+      CHECK_FALSE(node.contains("gain"));
+    }
+  }
+  // Even a subset on the untouched target cannot continue the interrupted gesture.
+  auto subset = staged;
+  subset["ops"].erase(0);
+  subset["live"].update({{"request", 3}, {"sample", 2}, {"begin", false},
+                          {"permit", live_permit(app, after_takeover)}});
+  CHECK(app.call(subset)["error"]["code"] == "superseded");
+
+  REQUIRE(local.call({{"method", "engine.subscribe"}, {"events", {"params"}}, {"min_interval_ms", 0}})["ok"]);
+  REQUIRE(app.call(batch(4, 0.7, 19))["status"] == "queued");
+  const auto adopted = terminal_outcome(local, hello, 4);
+  REQUIRE(adopted["status"] == "applied");
+  REQUIRE(adopted["changes"].size() == 2);
+  for (const auto& change : adopted["changes"])
+  {
+    CHECK(change["seq"] == adopted["seq"]);
+    CHECK(change["edit_position"] == 1);
+  }
+  const auto frame = local.wait_event("rig.params");
+  REQUIRE(frame["values"].size() == 2);
+  const auto retained = local.call({{"method", "rig.edit.read"}, {"engine_run_id", run}});
+  REQUIRE(retained["records"].size() == 1);
+  CHECK(retained["records"][0]["changes"] == adopted["changes"]);
+  CHECK(observed_gain(app) == doctest::Approx(0.7));
+}
+
+TEST_CASE("cross-chain parameter batch: one member can fence the whole gesture")
+{
+  Running running([](Config& config, const std::filesystem::path& root) {
+    config.warm_test_pace_us = 300000;
+    auto first = nlohmann::json::parse(gain_rig("Clean", 0.5));
+    auto second = first;
+    first["id"] = "guitar";
+    second["id"] = "voice";
+    write_file(root / "clean.json", nlohmann::json{{"name", "Clean"}, {"chains", {first, second}}}.dump());
+  });
+  Client app(running.config.socket_path), pedal(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("ljoss");
+  const auto local = pedal.hello("pedald");
+  CHECK(std::count(hello["features"].begin(), hello["features"].end(), "live_cross_chain") == 1);
+  const auto rig = app.call({{"method", "rig.get"}});
+  auto batch = live_gain(0.8, rig, {{"request", 1}, {"permit", live_permit(app, rig)},
+                                   {"gesture", 1}, {"sample", 1}, {"begin", true}});
+  batch["ops"][0]["chain"] = "guitar";
+  auto voice = batch["ops"][0];
+  voice["chain"] = "voice";
+  batch["ops"].push_back(voice);
+  auto invalid = batch;
+  invalid["ops"][1].erase("chain");
+  CHECK(app.call(invalid)["error"]["code"] == "bad_request");
+  invalid["ops"][1]["chain"] = "absent";
+  CHECK(app.call(invalid)["error"]["code"] == "unknown_chain");
+  invalid["chain"] = "guitar";
+  CHECK(app.call(invalid)["error"]["code"] == "bad_request");
+  invalid.erase("chain");
+  invalid.erase("live");
+  CHECK(app.call(invalid)["error"]["code"] == "bad_request");
+
+  REQUIRE(app.call(batch)["status"] == "queued");
+  auto physical = live_gain(0.2, rig, {{"request", 1}, {"physical", true}});
+  physical["chain"] = "voice";
+  REQUIRE(pedal.call(physical)["status"] == "queued");
+  const auto missed = terminal_outcome(pedal, hello, 1);
+  CHECK(missed["status"] == "superseded");
+  CHECK_FALSE(missed.contains("changes"));
+  const auto moved = terminal_outcome(app, local, 1);
+  REQUIRE(moved["status"] == "applied");
+  CHECK(moved["change"]["chain"] == "voice");
+  CHECK(observed_gain(app) == doctest::Approx(0.5));
+
+  const auto current = app.call({{"method", "rig.get"}});
+  auto continuation = batch;
+  continuation["ops"].erase(1);
+  continuation["live"].update({{"request", 2}, {"sample", 2}, {"begin", false},
+                                {"permit", live_permit(app, current)}});
+  CHECK(app.call(continuation)["error"]["code"] == "superseded");
+  batch["live"].update({{"request", 3}, {"gesture", 2}, {"permit", live_permit(app, current)}});
+  REQUIRE(app.call(batch)["status"] == "queued");
+  const auto reload = pedal.call({{"method", "rig.load"}, {"rig", "clean.json"}});
+  REQUIRE(reload["ok"] == true);
+  CHECK(reload["load_id"] != rig["load_id"]);
+  const auto stale = terminal_outcome(pedal, hello, 3);
+  CHECK(stale["status"] == "stale_load");
+  CHECK_FALSE(stale.contains("changes"));
+  CHECK(observed_gain(app) == doctest::Approx(0.5));
+}
+
+TEST_CASE("guarded parameter batch: a fan-out macro is one document effect")
+{
+  Running running([](Config& config, const std::filesystem::path& root) {
+    config.rig = (root / "macros.json").string();
+  });
+  Client app(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("rigpa");
+  const auto rig = app.call({{"method", "rig.get"}});
+  const auto permit = live_permit(app, rig);
+  const auto reply = app.call({{"method", "rig.patch"}, {"if_load", rig["load_id"]},
+                               {"ops", {{{"op", "set_param"}, {"element", "dly"}, {"param", "mix"}, {"value", 0.35}}}},
+                               {"live", {{"request", 1}, {"permit", permit}, {"gesture", 1}, {"sample", 1}, {"begin", true}}}});
+  REQUIRE(reply["status"] == "queued");
+  const auto adopted = terminal_outcome(app, hello, 1);
+  REQUIRE(adopted["status"] == "applied");
+  CHECK_FALSE(adopted.contains("changes"));
+  CHECK(adopted["change"]["param"] == "mix");
+  CHECK(adopted["change"]["value"].get<double>() == doctest::Approx(0.35));
+}
+
+TEST_CASE("live handoff: expiry and rig reactivation fence edits already in the renderer queue")
+{
+  Running running([](Config& config, const std::filesystem::path&) {
+    config.warm_test_pace_us = 300000;
+    config.retain_edit_outcomes = true;
+  });
+  Client app(running.config.socket_path);
+  Client pedal(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("ljoss");
+  const auto rig = app.call({{"method", "rig.get"}});
+  REQUIRE(pedal.call({{"method", "rig.edit.bind"}, {"engine_run_id", hello["engine_run_id"]},
+                      {"if_load", rig["load_id"]}, {"seq", rig["seq"]},
+                      {"preset_id", "preset"}})["ok"] == true);
+  const auto short_permit = live_permit(app, rig, 100);
+  const auto expiring =
+    live_gain(0.7, rig, {{"request", 1}, {"permit", short_permit}, {"gesture", 1}, {"sample", 1}, {"begin", true}});
+  REQUIRE(app.call(expiring)["status"] == "queued");
+  const auto expired = terminal_outcome(pedal, hello, 1);
+  CHECK(expired["status"] == "expired");
+  CHECK_FALSE(expired.contains("change"));
+  CHECK(observed_gain(app) == doctest::Approx(0.5));
+
+  auto old = expiring;
+  old["live"].update({{"request", 2}, {"permit", live_permit(app, rig)}, {"gesture", 2}});
+  REQUIRE(app.call(old)["status"] == "queued");
+  const auto reload = pedal.call({{"method", "rig.load"}, {"rig", "clean.json"}});
+  REQUIRE(reload["ok"] == true);
+  CHECK(reload["load_id"] != rig["load_id"]);
+  CHECK(terminal_outcome(pedal, hello, 2)["status"] == "stale_load");
+  CHECK(observed_gain(app) == doctest::Approx(0.5));
+  const auto replay = pedal.call({{"method", "rig.edit.read"}, {"engine_run_id", hello["engine_run_id"]}});
+  REQUIRE(replay["ok"] == true);
+  CHECK(replay["head"] == 0);
+  CHECK(replay["records"].empty());
+}
+
+TEST_CASE("live handoff: an old cursor reports a gap when an outcome is no longer retained")
+{
+  Running running;
+  Client pedal(running.config.socket_path);
+  running.wait_running(pedal);
+  const auto hello = pedal.hello("pedald");
+  const auto rig = pedal.call({{"method", "rig.get"}});
+  constexpr unsigned count = 257;
+  for (unsigned request = 1; request <= count; ++request)
+  {
+    const auto edit = live_gain(0.2, rig, {{"request", request}, {"physical", true}});
+    REQUIRE(pedal.call(edit)["status"] == "queued");
+    if (request % 16 == 0 || request == count)
+      REQUIRE(terminal_outcome(pedal, hello, request)["cursor"] == request);
+  }
+
+  const auto missed = pedal.call({{"method", "rig.live.outcomes"}, {"engine_run_id", hello["engine_run_id"]},
+                                  {"after", 0}});
+  CHECK(missed["error"]["code"] == "outcome_gap");
+  const auto too_old = pedal.call(live_gain(0.7, rig, {{"request", 1}, {"physical", true}}));
+  CHECK(too_old["error"]["code"] == "outcome_unknown");
+  CHECK(observed_gain(pedal) == doctest::Approx(0.2));
+  CHECK(pedal.call({{"method", "rig.get"}})["outcome_cursor"] == count);
 }
 
 TEST_CASE("events: mute, state and assets")
@@ -630,6 +1453,67 @@ TEST_CASE("events: rig.replaced on apply, documents false, and a warm and a cold
   CHECK(warm_event["name"] == "Clean");
   CHECK(warm_event["origin"]["tag"] == "footswitch:80");
   CHECK(warm_event["seq"] == warm_switch["seq"]);
+}
+
+TEST_CASE("guarded recall checks preset identity and the actual warm candidate")
+{
+  Running running([](Config& config, const std::filesystem::path& root) {
+    config.retain_edit_outcomes = true;
+    config.warm_cpus = {0};
+    config.warm_priority = 0;
+    auto clean = nlohmann::json::parse(gain_rig("Clean", 0.5));
+    clean["meta"] = {{"library_key", "old-preset"}};
+    write_file(root / "clean.json", clean.dump());
+    auto renamed = clean;
+    renamed["name"] = "Renamed";
+    write_file(root / "renamed.json", renamed.dump());
+  });
+  Client app(running.config.socket_path), pedal(running.config.socket_path);
+  running.wait_running(app);
+  const auto hello = app.hello("ljoss");
+  const auto local = pedal.hello("pedald");
+  const auto run = hello["engine_run_id"];
+  const auto active = app.call({{"method", "rig.get"}});
+  REQUIRE(pedal.call({{"method", "rig.edit.bind"}, {"engine_run_id", run}, {"if_load", active["load_id"]},
+                      {"seq", active["seq"]}, {"preset_id", "old-preset:shape"}})["ok"] == true);
+  REQUIRE(app.call(live_gain(0.7, active, {{"request", 1}, {"gesture", 1}, {"sample", 1},
+                                        {"begin", true}, {"permit", live_permit(app, active)}}))["status"] == "queued");
+  REQUIRE(terminal_outcome(pedal, hello, 1)["status"] == "applied");
+  REQUIRE(pedal.call(live_gain(0.9, active, {{"request", 1}, {"physical", true}}))["status"] == "queued");
+  REQUIRE(terminal_outcome(app, local, 1)["status"] == "applied");
+
+  REQUIRE(pedal.call({{"method", "rig.warm"}, {"rig", "crunch.json"}})["ok"] == true);
+  const auto deadline = std::chrono::steady_clock::now() + kWaitBudget;
+  bool warmed = false;
+  while (!warmed && std::chrono::steady_clock::now() < deadline)
+  {
+    const auto status = pedal.call({{"method", "engine.status"}});
+    for (const auto& entry : status["status"]["warm"]["set"])
+      warmed = warmed || (entry["state"] == "warm" && entry["blocks"].get<uint64_t>() > 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  REQUIRE(warmed);
+  const auto guard = nlohmann::json{{"engine_run_id", run}, {"identity_key", "library_key"}};
+  auto recall = nlohmann::json{{"method", "rig.switch"}, {"rig", "crunch.json"}, {"edit_recall", guard}};
+  const auto away = pedal.call(recall);
+  REQUIRE_MESSAGE(away["switched"] == "warm", away.dump());
+  recall["rig"] = "clean.json";
+  CHECK(pedal.call(recall)["error"]["code"] == "edit_recovery_pending");
+  auto renamed = recall;
+  renamed.update({{"method", "rig.load"}, {"rig", "renamed.json"}});
+  CHECK(pedal.call(renamed)["error"]["code"] == "edit_recovery_pending");
+  CHECK(pedal.call({{"method", "rig.get"}})["load_id"] == away["load_id"]);
+
+  // Once the preset commit is covered, the retained performance plan is still an older
+  // playback projection. Only the checked stored version can make it to the next load.
+  auto clean = nlohmann::json::parse(gain_rig("Clean", 0.7));
+  clean["meta"] = {{"library_key", "old-preset"}};
+  write_file(std::filesystem::path(running.config.rigs_root) / "clean.json", clean.dump());
+  REQUIRE(pedal.call({{"method", "rig.edit.ack"}, {"engine_run_id", run}, {"through", 1}})["acknowledged"] == 1);
+  const auto back = pedal.call(recall);
+  REQUIRE_MESSAGE(back["switched"] == "cold", back.dump());
+  CHECK(back["load_id"] != active["load_id"]);
+  CHECK(observed_gain(app) == doctest::Approx(0.7));
 }
 
 TEST_CASE("events: a connection that never subscribed hears only its replies, and unsubscribe stops them")

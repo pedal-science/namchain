@@ -119,6 +119,10 @@ oracle comparison that fails because a node failed is telling the truth.
 
 ## The structural transition
 
+The control thread hands all of a document's chain plans and associated ramps to the renderer
+with one ring publication. A refused publication leaves the current plans and document intact.
+The renderer can stagger chain fades once it has received the complete set.
+
 A structural publish (`rig.load`, a SIGHUP reload, and the structural `rig.patch` ops) compiles
 and prewarms a complete new plan on the control thread, exactly as before. What changed is what the
 render thread does with it:

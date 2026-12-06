@@ -15,7 +15,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +25,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <json.hpp>
@@ -822,6 +825,26 @@ int main(int argc, char** argv)
     hello["client"] = {{"name", options.client}};
 
   const bool asked_for_hello = options.command == "hello";
+  nlohmann::json handshake;
+  const auto exchange = [&](const nlohmann::json& command, nlohmann::json& response) {
+    if (!transport.send_message(command.dump(), error) || !transport.receive_message(reply, error))
+    {
+      std::fprintf(stderr, "namchainctl: %s\n", error.c_str());
+      return false;
+    }
+    response = nlohmann::json::parse(reply, nullptr, false);
+    if (response.is_discarded())
+    {
+      std::fprintf(stderr, "namchainctl: invalid reply to %s\n", command["method"].get<std::string>().c_str());
+      return false;
+    }
+    if (response["ok"] != true)
+    {
+      std::fprintf(stderr, "namchainctl: %s\n", response["error"].dump().c_str());
+      return false;
+    }
+    return true;
+  };
   if (asked_for_hello)
   {
     request["token"] = options.token;
@@ -833,7 +856,7 @@ int main(int argc, char** argv)
       std::fprintf(stderr, "namchainctl: %s\n", error.c_str());
       return kExitUsage;
     }
-    const auto handshake = nlohmann::json::parse(reply, nullptr, false);
+    handshake = nlohmann::json::parse(reply, nullptr, false);
     if (handshake.is_discarded() || handshake["ok"] != true)
     {
       // The code as well as the message, in the same shape as a refused command: "unauthorized" is
@@ -844,6 +867,50 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "namchainctl: handshake refused: %s: %s\n",
                      handshake["error"]["code"].get<std::string>().c_str(),
                      handshake["error"]["message"].get<std::string>().c_str());
+      return kExitRefused;
+    }
+  }
+
+  if ((options.command == "mute" || options.command == "panic") && handshake.contains("features"))
+  {
+    const auto& features = handshake["features"];
+    if (std::find(features.begin(), features.end(), "live_mute") != features.end())
+    {
+      using namespace std::chrono_literals;
+      const auto deadline = std::chrono::steady_clock::now() + 250ms;
+      nlohmann::json rig;
+      if (!exchange({{"method", "rig.get"}}, rig))
+        return kExitRefused;
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+      nlohmann::json permit;
+      if (remaining < 1ms || !exchange({{"method", "rig.live.permit"}, {"ttl_ms", remaining.count()},
+                                       {"if_load", rig["load_id"]}, {"if_seq", rig["seq"]}}, permit))
+        return kExitRefused;
+      if (std::chrono::steady_clock::now() >= deadline)
+      {
+        std::fprintf(stderr, "namchainctl: the mute request expired\n");
+        return kExitRefused;
+      }
+      request["if_load"] = rig["load_id"];
+      request["live"] = {{"request", 1}, {"permit", permit["permit"]}};
+      nlohmann::json mute_outcome;
+      if (!exchange(request, mute_outcome))
+        return kExitRefused;
+      while (mute_outcome["status"] == "queued" && std::chrono::steady_clock::now() < deadline + 100ms)
+      {
+        std::this_thread::sleep_for(10ms);
+        if (!exchange({{"method", "rig.live.outcomes"}, {"engine_run_id", handshake["engine_run_id"]},
+                       {"connection", handshake["connection"]}, {"request", 1}}, mute_outcome))
+          return kExitRefused;
+      }
+      if (options.command == "panic" && mute_outcome["status"] == "applied")
+        mute_outcome["panic"] = true;
+      if (!options.quiet)
+        std::cout << mute_outcome.dump(options.compact ? -1 : 2) << "\n";
+      if (mute_outcome["status"] == "applied")
+        return kExitOk;
+      std::fprintf(stderr, "namchainctl: mute %s\n", mute_outcome["status"].get<std::string>().c_str());
       return kExitRefused;
     }
   }

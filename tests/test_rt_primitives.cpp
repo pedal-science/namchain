@@ -128,6 +128,26 @@ TEST_CASE("ring survives wrapping far past its capacity")
   CHECK(ring.refused() == 0u);
 }
 
+TEST_CASE("ring offers a complete batch or leaves the existing queue intact")
+{
+  namchain::rt::SpscRing<int> ring(4);
+  const int batch[] = {3, 4, 5};
+  REQUIRE(ring.push(1));
+  REQUIRE(ring.push(2));
+  CHECK_FALSE(ring.push_batch(batch));
+  CHECK(ring.size() == 2u);
+  int value = 0;
+  REQUIRE(ring.pop(value));
+  CHECK(value == 1);
+  REQUIRE(ring.push_batch(batch)); // crosses the physical end of the ring
+  for (int expected : {2, 3, 4, 5})
+  {
+    REQUIRE(ring.pop(value));
+    CHECK(value == expected);
+  }
+  CHECK_FALSE(ring.pop(value));
+}
+
 TEST_CASE("ring transfers every item exactly once across two real threads")
 {
   // The case the ring exists for, and the one a single-threaded test cannot check: with two

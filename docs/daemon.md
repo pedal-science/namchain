@@ -380,11 +380,11 @@ One JSON object per message in each direction, over either transport above. A re
 | `engine.assets` | `{"refresh": true?}` | the model and impulse-response library: an entry per file with its `id`, where it is, its size and mtime, and the rate/architecture/length when the file's own header says so. See docs/assets.md |
 | `engine.status` | — | device state, backend, channels, rig/generation, blocks, `xruns` (since the stream came up) and `startup_xruns` (what starting it cost, reported separately so it is not charged to the render path and does not raise the `xruns` health warning; rewritten by every open, since a reopened device's counter starts at zero), a `queue` object (the output queue's cap and floor, and its `output_drops`, `output_target_drops`, `floor_insertions`, `capture_bursts` and `prefill_frames` — the silence written at open to bring the queue to its target, which is output latency paid once), a `record` object (as `engine.record`), a `render` object (each block's time from its capture read to its playback write against the period's deadline: `deadline_us`, `worst_us`, `worst_percent`, `over_90_percent`, `over_deadline`, and `load_histogram` as `[percent, blocks]` pairs for the non-empty 1% buckets, 100 meaning at or past the deadline; all cumulative, so a poller takes deltas), device lost/restored counts, mute, RT state, retired-pending, `params_applied`/`params_stale`, `failed_nodes`/`guard_trips`, a `chains` array (below), a `control` object (the transports, above), a `cost` object ("Cost and admission", below), `health`/`issues` (below), the PCM `format` the device was opened with, the audio `levels` ("Levels", below, with the same shape `engine.levels` returns), and — for ALSA — a `backend_diagnostics` object that splits the one `xruns` number into `capture_overruns` and `playback_underruns` beside `recoveries`, `gate_capture_xruns`, `floor_inserted_frames`, `settle_discarded_frames`, `occupancy_mismatches` and `period_exact` |
 | `engine.levels` | — | the audio levels, and only them: `state`, `blocks`, `generation`/`audible_generation`, `sample_rate`, `period_size`, `input` and `output` (per device channel: a `peak` in dBFS, an `rms`, a `clipped` count and a `frames` count), and a `chains` array of `{id, name, output_channel, muted, out: {peak, rms, frames, clipped}, nodes: [{node, element, role, peak, rms, frames}]}`. **Read-only and small**, which is why it is a method of its own: a meter polls this rather than building the whole of `engine.status` twenty times a second. Each read *takes* its window (see "Levels", below) |
-| `engine.mute` | `{"mute": true\|false, "chain": "id"?}` | the new state; with `chain`, that chain alone is muted and the engine-wide flag is left alone |
-| `engine.panic` | — | mutes unconditionally (the only other route to silence) |
+| `engine.mute` | `{"mute": true\|false, "chain": "id"?}`, with the live scope described below | whole-output mute or per-chain mute |
+| `engine.panic` | live scope described below | whole-output mute |
 | `engine.record` | `{"action": "start", "name": "…", "seconds": 600?, "tap_nodes": false?, "trace": false?, "switch_window_ram": false?, "switch_window_pre_s": 0.5?, "switch_window_post_s": 0.5?, "stream_to": "host:port"?}`, `{"action": "mark", "label": "…", "trigger_ns": …?}`, `{"action": "stop"}`, or `{}` | `record`: whether one is running, its name and path, periods and seconds so far, ring overflows, `trace_events`, `trace_overflows`, `stream_bytes`, `switches_captured`, and the dropped/inserted/xrun totals (or `label`, `t_ns`, `period`, `queued` for `mark`). See "Recording what the device heard", below |
 | `rig.load` | `{"rig": "name.json"}`, with `{"lite_first": true}` to publish the rig's Lite first and its Full behind it | compiled and published; returns `rig`, `generation`. With `lite_first`, the reply also carries `lite_first`, `lite` and `full` — what each of the two publishes did — because the temporary Lite cannot be seen from a later poll ("Lite-first publishes", below) |
-| `rig.apply` | `{"document": { … }}` — a whole document, parsed by the same parser a rig file goes through | `name`, `chains`, `generation`; relative model paths resolve against the rigs root |
+| `rig.apply` | `{"document": { … }}` — a whole document, parsed by the same parser a rig file goes through. Local callers can add `activate: true` when `rig_apply_activate` is advertised. | `name`, `chains`, `generation`; relative model paths resolve against the rigs root |
 | `rig.patch` | `{"ops": [...], "chain": "id"?}` — `set_param`, `add_node`, `remove_node`, `connect`, `disconnect`, `rewire`, `swap_model`, `bypass`. A target is named by `node`, or by `element` with an optional `role` (and `port` for a per-port parameter) | `kind` (`smooth` or `structural`), `applied`, `chain`, `generation` |
 | `rig.get` | — | the rig path (empty for an applied document), `source` (`file`/`applied`), `generation`, `loaded`, the current `document` as the engine parsed it, the `lowered` graph it became (macros expanded, with the engine-minted ids), and a per-chain summary |
 | `rig.state` | — | what the running nodes have *derived* from their parameters or from the audio they have heard, for the node types that report: `generation`, and a `nodes` array of `{chain, node, element, role, type, state}`, where `state` is the node type's own vocabulary. Empty when no node reports. See "What a node has derived", below |
@@ -423,12 +423,284 @@ also carry:
   `"tag": "footswitch:81"` with the `rig.switch` a press became, and a view shows "footswitch → Crunch".
 - `if_seq`, the document sequence the client last saw. If the document has moved on since, the request
   is refused as `conflict` and nothing changes; the client reads again and decides.
+- `if_load`, the opaque `load_id` from the snapshot the request targets. This precondition is scoped
+  to an engine run and one activation of a rig. It refuses an old load as `stale_load` and an
+  unresolved warm handover as `busy`. A fresh activation gets a new ID even when the renderer can
+  reuse its plans. Edits within that load keep the ID. Use `if_seq` as well when the edit depends on
+  the document contents. `engine.hello` advertises `if_load` and gives the `engine_run_id`.
 
 Their replies, `rig.get` and `engine.subscribe` carry **`seq`**: a counter of changes to the running
 document, one per request that changed it (a patch of ten knob values is one), per replacement, and per
 warm switch. It is not the generation: a ramped parameter changes the document without compiling
-anything, so it moves `seq` and leaves `generation` alone. A request that changes nothing — applying
-what `rig.get` returned — moves neither.
+anything, so it moves `seq` and leaves `generation` alone. Applying what `rig.get` returned
+within the same load is a fixed point. Explicit activation advances the sequence and replaces
+the load ID. The replies, `rig.get`, the subscription response and rig events carry the load ID.
+The scope check happens on the control thread. A smooth reply acknowledges queue publication.
+
+An explicit in-memory activation through `rig.apply` is a selection. It assigns a fresh load ID
+even when the document's name and contents match, and emits `rig.replaced` with `why: "load"`.
+Use `if_load` to scope the selection to the observed playing context. This supports selecting a
+working preset during a delayed storage write.
+
+When `rig_checkpoint` is advertised, `rig.get` with `checkpoint: true` returns the document,
+load and sequence without the lowered graph. It returns `busy` while published graph work or
+a warm transition is unresolved. Guarded parameter writes enter this view on renderer adoption,
+so a queued sample leaves the earlier confirmed document available. A checkpoint describes a
+renderer state, including its parameter targets. Queued output frames can still be playing.
+
+### Device output bypass
+
+`engine.output_bypass` with no arguments reads the route reported in `engine.status` and
+`engine.state`. Local callers can pass `on: true|false` or `toggle: true`. A timed request
+sets an explicit value and carries `engine_run_id`, `if_revision` and `deadline_ns` in the
+engine host's monotonic raw clock. The renderer checks that the next block can reach the
+output in time, budgeting a render period and the device's output buffer.
+
+A successful reply can describe a queued change. `resolved_revision` identifies the most
+recent route selection the renderer resolved, with `expired` set if it missed the deadline.
+`active` is the dry-route selection. `render_route` can be `rig`, `dry`, `muted` or `unknown`
+and describes the output being rendered. Previously rendered audio can still be queued.
+
+The route operates after rig rendering and switching, with a single block's linear transition
+between rig output and the first capture channel sent dry to the configured outputs. The rig
+continues rendering behind dry bypass. Master mute and panic silence either route. A new
+engine run starts on rig output.
+
+`output_bypass_hold` allows a persistent local connection to send `hold: "<press-token>"` with
+the same engine run, revision field and deadline. A newer latch revision leaves the hold eligible
+because the hold leaves the latch intact. The renderer adopts a temporary dry route. The
+owner sends `release: "<press-token>"` to uncover the current latched route. Release has a
+reserved queue slot, remains eligible after the press window, and applies on owner disconnect.
+A different connection or token receives `stale_hold`. `held` and `latched` report the renderer's
+two inputs to the effective dry route. Preset selection and rig edits preserve both.
+
+### Momentary effect bypass
+
+`effect_bypass_hold` adds `rig.effect_hold`. With no arguments it returns the latest
+`effect_hold` receipt. A persistent local connection may send `hold`, an opaque press token,
+with `element`, `if_load`, `if_seq` and `deadline_ns` in the host monotonic raw clock. An
+eligible element resolves to one bypassable render node. The renderer verifies the load,
+compiled plan and time available for queued audio before adoption.
+
+The matching `release` token and `if_load` from the same connection clear that hold at a render
+boundary. Release remains eligible after the press deadline. Connection loss cancels the hold.
+The renderer also clears it when its load or compiled target changes. The scoped override stays
+outside the editable document, checkpoint and retained edit feed. `engine.state`, `engine.status`
+and command replies report its `load_id`, `element`, `serial`, `held` and `status`. Queued audio
+can still reflect the former route after a renderer confirmation.
+
+### Guarded live parameter handoff
+
+The `live_params` capability adds the `live` envelope to `rig.patch` for a numeric `set_param`.
+With `live_batches`, a guarded patch can set up to 16 numeric document values and dispatch up to
+16 rendered parameters in total. A macro can drive several of those parameters. With
+`live_cross_chain`, the same batch can span chains. Omit the request's top-level `chain` and give
+every operation its own `chain` string. The single-chain form still accepts a top-level `chain`
+and permits omission for a one-chain rig. The two forms cannot be mixed. Duplicate rendered
+targets are refused, including alternate spellings of one control. Structural edits and
+runtime-only per-port changes still use their existing paths.
+
+1. Read the current `rig.get` revision. On the connection that will send app samples, call
+   `rig.live.permit` with that snapshot's `if_load` and `if_seq` and a `ttl_ms` from 1 to 1000.
+   The reply gives a `permit` tied to that connection, load, graph and observed control authority.
+   It expires on the engine's monotonic clock, measured from when the engine issued it. Attach the
+   permit held when the sample was created. Refresh permits from current state for future samples.
+2. Send the patch with `if_load` and `"live": {"request": 1, "permit": 12, "gesture": 1, "sample": 1,
+   "begin": true}`. Use strictly increasing positive request numbers on the connection and
+   gesture numbers for deliberate starts. Use strictly increasing positive sample numbers within
+   a gesture. Set `begin: false` on its later samples. A deliberate gesture starting from a current
+   permit can claim a control. The current owner can start a new gesture under the same valid
+   permit. A superseded gesture cannot regain its old claim.
+   A batch's continuation must cover the same rendered targets. Taking over any member ends
+   the whole gesture, including its queued and delayed samples.
+3. A mapped physical source sends `"live": {"request": 1, "physical": true}` with `if_load`.
+   This requires a Unix socket connection or authenticated TCP accepted from a loopback address.
+   The engine marks the source class `performance` and fences queued conflicting app samples.
+   Part of the bounded renderer queue is reserved for physical commands.
+
+`status: queued` confirms staging. The renderer checks the live scope, deadline and every target
+before claiming the whole batch at one render boundary. If any chain or parameter fails
+preflight, no value takes effect. An applied result carries each value's chain and one common
+applied revision. For a timed edit the renderer budgets a device output buffer plus one period
+against the permit deadline. The resulting block number identifies adoption or refusal, and actual playback
+at the output remains a separate observation.
+
+`rig.live.outcomes` takes the `engine_run_id` from `engine.hello` and either the original
+`connection` and `request` numbers or an `after` cursor, starting at zero. It can be read on a
+different connection. Terminal outcomes are `applied`, `expired`, `superseded`, `stale_load`
+or `target_unavailable`. Each carries a cursor, load ID, class and block. An applied outcome
+carries one normalized `change` or the complete `changes` array, with a server-assigned
+`origin.class` on each member. When the current document changes, the outcome and all its values
+share one document sequence. A value may carry `remove_param` when it replaces an alternate
+spelling in the document. Only applied values are published in
+the coalesced `rig.params` stream. To receive terminal results as they happen, explicitly include
+`outcomes` in the `engine.subscribe` event list. The `rig.live.outcome` event carries the same
+cursor and fields as the queried result. It has its own order and includes the subscriber's own
+outcomes even with `echo: false`. After subscribing, read `rig.get` for a snapshot and its
+`outcome_cursor`. Use the cursor to identify new outcomes and to catch up after a stream gap.
+If the acknowledgement is lost, query the original identity.
+A repeated request number on the original connection returns the retained result or
+`outcome_unknown`, with no second application. A refused admission may only have its immediate
+error reply. A new connection is a new request scope.
+
+The request result reader retains the latest 256 terminal results in memory. A cursor outside the
+retained range yields `outcome_gap`, and a different engine run yields `stale_run`. Start a new
+view from a current snapshot after either error. Legacy `rig.apply` and `rig.patch` may return
+`busy` while guarded handoffs await a result.
+
+### Guarded structural document edit
+
+With `live_documents`, a client can submit a guarded `rig.apply` for the current preset. Send the
+full `document`, `if_load`, `if_seq`, and `"live": {"request": 42, "permit": 12}`. Use the permit
+issued against that exact document revision and the same increasing request numbers as guarded
+parameters. The selected preset name and load stay the same. The command is a preset edit.
+
+The reply is `queued` while the worker compiles the changed chains. Query or subscribe through
+`rig.live.outcomes` using the original request identity. A queued lookup may report `stage`
+`preparing` or `renderer`. The engine rechecks the base document and preparation inputs at
+handoff. At the render boundary it checks the scope and budgets the output queue and staggered
+fades against the permit deadline. An eligible physical movement can supersede the entire
+publication until the renderer claims it. Submitting a superseded or expired candidate again
+requires fresh intent and a permit from the current snapshot.
+
+`applied` identifies the adopted block, revision and plan generation. The `rig.replaced` event
+carries the applied document and its edit origin, including for the sender. Other terminal
+outcomes include `superseded`, `stale_load`, `expired`, `target_unavailable` and `compile_failed`.
+Only one candidate owns compiler resources at a time. With retention enabled, admission also
+requires a managed preset binding and room in the feed. An applied change identifies its
+`edit_position` in the replacement event and terminal outcome.
+
+Set `require_guarded_rig_writes` to true to enforce this contract. The engine advertises the
+active setting as a feature and returns `unsupported` for legacy `rig.patch`, `rig.apply`,
+`rig.load` and `rig.switch` on both Unix and TCP. With retained outcomes enabled, a selection
+also requires the local preset service's `edit_recall` scope. `SIGHUP` refreshes the cost table
+and asset inventory while keeping the playing load. This setting defaults to false.
+
+### Guarded output mute and panic
+
+With `live_mute`, send `engine.mute` or `engine.panic` with `live: {request, permit}` from
+the issuing connection. A per-chain mute also sends the observed `if_load`. The permit is
+issued by `rig.live.permit` against the playing snapshot, including the empty snapshot at
+startup. An intervening mute invalidates the earlier permit for mute writes. A per-chain handoff
+also checks the load and render plan again at the output block.
+
+Look up the original request using `rig.live.outcomes`. The queued receipt means the renderer
+has yet to decide. The terminal outcome says whether the mute took effect, expired or lost
+its target. A repeated request number retrieves the original outcome. It cannot mute again.
+Whole-output mute applies to processed and dry audio. The dry latch, playing preset and undo
+history are independent, and earlier buffered audio still plays out. A chain mute affects
+only that chain's contribution to the processed bus. Unguarded mute and panic return
+`unsupported` when `require_guarded_rig_writes` is active.
+
+With `conditional_master_mute`, an applied master mute or panic receipt includes
+`previous_mute` and `mute_revision`. A guarded master mute can include both
+`engine_run_id` and `if_mute_revision` to require that exact master state. Every applied
+master change advances it, including a panic while already muted. Per-chain mute and
+tuner changes are independent of this revision.
+
+An eligible panic supersedes a conditional master unmute while it is still awaiting
+the renderer. The restore receives a `superseded` outcome. The panic has its own
+renderer outcome and deadline. Once the renderer has claimed a restore, the engine
+uses the ordinary busy and revision checks.
+
+### Guarded block and history edits
+
+With `live_document_patches`, the same handoff also accepts a single-chain `rig.patch`. Send
+`ops`, `chain` when required, the same `if_load` and `if_seq`, and
+`"live": {"document": true, "request": 42, "permit": 12}`. A bypass, model swap or other
+discrete patch uses the usual patch validation and the current document's asset base. The
+entire candidate enters the structural handoff and has one document outcome. Rampable
+batches use the numeric gesture envelope.
+
+With `live_effect_toggle`, the local input service can send `rig.effect_toggle` with `element`,
+the observed `if_load` and `if_seq`, and a live request and permit carrying `deadline_ns`.
+The engine takes the inverse of the block's current bypass state across its members and publishes
+one timed outcome. The change has performance provenance and stays outside preset history.
+The local service also uses `rig.rename` with `name`, `if_load` and `if_seq` after a library
+rename. It updates the playing label without changing the load, render generation or edit binding.
+
+`live_history` extends guarded `rig.apply` for the authenticated local service when edit retention
+is enabled. Supply `live.history` with `{head: uint, direction: "undo" | "redo"}` alongside the
+normal request and permit, the exact `if_load` and `if_seq`, and `live.deadline_ns` in the engine
+host's monotonic raw clock. The service owns and validates the history head. The engine uses the
+earlier deadline from the permit or request and reports `operation: "history"` in the outcome.
+An adopted step retains `origin.history` with its before and after documents and advances the
+document sequence even when a temporary performance setting masks the audible change. The
+service uses this record to reconstruct the same history movement after a restart.
+
+### Timed preset selection
+
+An engine advertising `live_selection` accepts a `live` request on `rig.load`,
+`rig.switch`, and local `rig.apply` with `activate: true`. Send the observed `if_load`
+and `"live": {"request": 42, "permit": 12}`. Selection uses the load scope of the
+permit. Its document revision may advance as a result of changes to the outgoing
+preset. An explicit `if_seq` still opts into an exact document precondition.
+
+A local selector can also supply `live.deadline_ns`, expressed in the engine host's
+monotonic raw clock. The earlier of the permit and trigger deadlines applies. A
+service can therefore account for elapsed time before it obtained the engine permit.
+
+`queued` reports preparation or renderer handoff. Cold selection compiles a complete
+candidate on a worker. It rechecks the preset file and any `edit_recall` coverage when
+the candidate is ready. `rig.switch` uses matching prepared warm content if available.
+With `fallback: false`, missing warm content returns `warm_not_ready`. A staged warm
+handover that misses its deadline is withdrawn.
+
+`rig.live.outcomes` reports `operation: "selection"`. An applied outcome carries the
+new load ID, revision, render block, and warm or cold result. The engine broadcasts the
+same applied load and cause in `rig.replaced`. Expiry leaves the previous load in place.
+With `lite_first: true`, a cold selection can adopt the Lite and then promote the Full
+in the background under the same load. The deadline covers the first activation.
+
+A local selection authority can send `rig.live.cancel_selection` with the original
+`engine_run_id`, `connection` and `request`. A `superseded` response guarantees that the
+request cannot adopt. `selection_committed` means the renderer has already claimed it.
+Read its outcome before changing any scheduling context that depends on the selection.
+
+### Retained applied edit feed
+
+Set `retain_edit_outcomes` to `true` in the daemon configuration when a local durable consumer
+is present. The engine then advertises `edit_feed`. It reserves one of 64 slots before admitting
+a guarded preset edit. A declined or superseded handoff releases its reservation. Only applied
+edits enter the feed. A full feed or a graph awaiting its preset binding returns `busy` to guarded
+preset edits. Retained before/after document payloads have a combined 4 MiB budget. A single
+effect larger than the budget returns `too_large`. Physical input continues to use the renderer
+queue with its existing reserved capacity.
+
+Use a Unix connection or authenticated loopback TCP for these methods. Supply `engine_run_id`
+from `engine.hello` with every call. The engine run bounds the lifetime of the feed.
+
+| Method | Contract |
+|---|---|
+| `rig.edit.bind` | Bind an opaque `preset_id` to the currently observed graph with `if_load` and `seq`. Guarded document edits carry the binding to the adopted graph through their retained position. A new activation or a graph changed outside the feed requires a new binding. |
+| `rig.edit.read` | Read at most eight records after the optional `after` position, which defaults to the last acknowledgement. Returns `acknowledged`, the last position returned in `through`, and the current `head`. Repeated reads leave the feed intact. A record too large for one Unix packet can be read over authenticated loopback TCP. |
+| `rig.edit.ack` | Release the contiguous prefix ending at `through` after its effects or recovery classifications are durable. Repeating an acknowledgement returns the current acknowledged position. |
+
+A record identifies the connection, request, rig, load, graph revision and render block.
+Numeric records carry the complete normalized change or batch. Every member includes its node
+type, original gesture identity and the edit's position. Structural records carry the normalized
+`document_edit.before` and `document_edit.after` and the edit origin. A record with
+`graph_position` depends on the graph produced by the structural edit at that earlier position
+under the same `preset_id` binding. Local `rig.get` reports the feed positions, current graph
+revision and any binding. Its `load_position`, when present, is the latest outstanding applied
+edit for the current load. A position outside the available range returns `outcome_gap`. A new engine run
+returns `stale_run` for the old cursor. The consumer accounts for any unresolved work from
+the previous run using its durable records and the current snapshot.
+
+When `edit_recall` is advertised, local selection requests can include an `edit_recall` object.
+Send `engine_run_id` and `identity_key`, the document metadata key the local library uses for
+preset identity. The library uses the identity alone in that field and `identity:graph` for
+the bound `preset_id`. The engine checks the identity on the selected file, with the document
+name as a fallback for older files without metadata. `rig.load` and `rig.switch` return
+`edit_recovery_pending` if this preset has an outstanding retained handoff or an unacknowledged
+edit. A guarded warm switch reuses its prepared content only when it matches the checked file.
+An unrelated preset remains eligible.
+
+A local `rig.apply` with `activate: true` can additionally give `working_scope` and `through`
+in `edit_recall`. Supply these only with the verified working document that includes the exact
+effects through that position. The engine refuses newer edits. If a structural effect changed
+the graph, recall uses the stable preset identity and verified feed position. On success the
+engine binds the new load to the supplied working scope.
 
 ### Where a document comes from, and what a client can read back
 
@@ -508,7 +780,7 @@ chain quietly playing on channel 0.
 `features` in `engine.hello` and `engine.status` is the list of what a client can rely on:
 `multi_chain`, `documents`, `rig_apply`, `rig_get_document`, `structural_crossfade`, `smooth_params`,
 `bypass`, `guard`, `per_chain_mute`, `schema`, `tcp_transport`, `assets`, `record`, `local_transitions`,
-`meta`, `bypass_ramp`, `cost`, `node_state`, `events`, `client_name`, `op_tag`, `if_seq`, `levels`. It grows as the slices land, and
+`meta`, `bypass_ramp`, `cost`, `node_state`, `events`, `client_name`, `op_tag`, `if_seq`, `if_load`, `levels`. It grows as the slices land, and
 absence is how a client degrades rather than guesses: a client that does not see `levels` hides its
 meters rather than drawing a floor.
 
@@ -565,7 +837,8 @@ replaces the one waiting, and a connection is sent at most one `rig.params` fram
 streamed at 100 Hz therefore reaches a 50 ms subscriber as about 20 frames a second, each with the
 latest value, and the last value is always sent. **Order holds**: a connection's waiting values are
 sent before any `rig.patched` or `rig.replaced`, so a value is never applied to a document that has
-already gone.
+already gone. Set `min_interval_ms: 0` to deliver each revision as a complete frame without
+coalescing it with another revision.
 
 **A slow reader cannot cost the engine memory.** Each connection's unsent events are capped at 256 KiB;
 past that, what is waiting is dropped and so is everything after it, until the connection has drained

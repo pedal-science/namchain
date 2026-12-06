@@ -34,6 +34,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <random>
 #include <set>
 #include <system_error>
 
@@ -119,7 +120,7 @@ constexpr int kOldestProtocolVersion = 1;
 /// parameter rather than a constant because with the feature off the honest answer is that this
 /// daemon does not do it: a client that sees "levels" polls a method that will refuse it, and a
 /// client that does not see it has no meters, which is the truth.
-nlohmann::json protocol_features(bool measure_levels)
+nlohmann::json protocol_features(const Config& config)
 {
   nlohmann::json features = nlohmann::json::array({"multi_chain", "documents", "rig_apply",
                                                    "rig_get_document", "structural_crossfade",
@@ -127,9 +128,26 @@ nlohmann::json protocol_features(bool measure_levels)
                                                    "per_chain_mute", "schema", "tcp_transport",
                                                    "assets", "record", "local_transitions", "meta",
                                                    "bypass_ramp", "cost", "node_state", "events",
-                                                   "client_name", "op_tag", "if_seq"});
-  if (measure_levels)
+                                                   "client_name", "op_tag", "if_seq", "if_load", "live_params", "live_batches",
+                                                   "live_cross_chain", "rig_apply_activate", "rig_checkpoint", "output_bypass",
+                                                   "output_bypass_hold", "effect_bypass_hold", "live_effect_toggle",
+                                                   "rig_rename", "live_mute", "conditional_master_mute",
+                                                   "live_documents", "live_document_patches", "live_selection"});
+  if (config.require_guarded_rig_writes)
+  {
+    features.push_back("require_guarded_rig_writes");
+    features.push_back("pedal_tuner");
+    features.push_back("tuner_dismiss_open");
+    features.push_back("tuner_revision_guard");
+  }
+  if (config.levels)
     features.push_back("levels");
+  if (config.retain_edit_outcomes)
+  {
+    features.push_back("edit_feed");
+    features.push_back("edit_recall");
+    features.push_back("live_history");
+  }
   return features;
 }
 
@@ -452,6 +470,7 @@ struct ResolvedEdit
   /// structural edit see what is playing. Empty `document_node` means "not a document parameter":
   /// a per-port setting, or a primitive inside a macro, both of which are runtime state.
   std::string document_node;
+  std::string document_type;
   std::string document_param;
   double value = 0.0;
   bool is_text = false;
@@ -608,6 +627,7 @@ bool resolve_smooth_edit(const EditContext& context, const nlohmann::json& op, R
         edit.commands.push_back(command);
       }
       edit.document_node = macro_spec->id;
+      edit.document_type = macro_spec->type;
       edit.document_param = param;
       edit.value = value;
       return true;
@@ -706,6 +726,7 @@ bool resolve_smooth_edit(const EditContext& context, const nlohmann::json& op, R
       if (spec.id == id)
       {
         edit.document_node = spec.id;
+        edit.document_type = spec.type;
         edit.document_param = param;
         edit.value = value;
         break;
@@ -1148,6 +1169,19 @@ void Daemon::accept_connections(int listener, PeerKind peer)
     connection.fd = fd;
     connection.session.peer = peer;
     connection.session.authorized = peer == PeerKind::Local;
+    if (peer == PeerKind::Remote)
+    {
+      sockaddr_storage address{};
+      socklen_t length = sizeof(address);
+      if (::getpeername(fd, reinterpret_cast<sockaddr*>(&address), &length) == 0)
+      {
+        if (address.ss_family == AF_INET)
+          connection.session.loopback =
+            (ntohl(reinterpret_cast<const sockaddr_in&>(address).sin_addr.s_addr) >> 24) == 127;
+        else if (address.ss_family == AF_INET6)
+          connection.session.loopback = IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6&>(address).sin6_addr);
+      }
+    }
     connection.accepted_at = std::chrono::steady_clock::now();
     connection.peer = peer == PeerKind::Remote ? config_.tcp_address : "unix";
 
@@ -1285,6 +1319,7 @@ void Daemon::flush_params(Connection& connection)
     return;
   nlohmann::json frame;
   frame["event"] = "rig.params";
+  frame["load_id"] = connection.params_load_id;
   uint64_t seq = 0;
   for (const nlohmann::json& value : connection.params)
     seq = std::max<uint64_t>(seq, value.value("seq", uint64_t{0}));
@@ -1305,14 +1340,16 @@ void Daemon::emit_event(const char* kind, const nlohmann::json& frame, uint64_t 
   for (Connection& connection : clients_)
   {
     const Session::Subscription& sub = connection.session.subscription;
-    const bool wanted = (k == "rig" && sub.rig) || (k == "state" && sub.state) || (k == "assets" && sub.assets);
+    const bool wanted = (k == "rig" && sub.rig) || (k == "state" && sub.state) || (k == "assets" && sub.assets) ||
+                        (k == "outcomes" && sub.outcomes);
     if (!wanted)
       continue;
     if (!sub.echo && origin != 0 && connection.session.id == origin)
       continue;
     // Values waiting to be coalesced go first: a value must never arrive after the document it
     // belonged to has been replaced.
-    flush_params(connection);
+    if (k != "outcomes")
+      flush_params(connection);
     if (!sub.documents && !without_document.is_null())
     {
       if (slim.empty())
@@ -1328,7 +1365,7 @@ void Daemon::emit_event(const char* kind, const nlohmann::json& frame, uint64_t 
   }
 }
 
-void Daemon::emit_param(const nlohmann::json& value, const std::string& key, uint64_t origin)
+void Daemon::emit_params(const std::vector<std::pair<std::string, nlohmann::json>>& values, uint64_t origin)
 {
   for (Connection& connection : clients_)
   {
@@ -1337,26 +1374,24 @@ void Daemon::emit_param(const nlohmann::json& value, const std::string& key, uin
       continue;
     if (!sub.echo && origin != 0 && connection.session.id == origin)
       continue;
-    // The value waiting under the same key is replaced in place, so the order a value first moved in
-    // is the order it is sent in, and only the newest of a stream is ever sent.
-    bool replaced = false;
-    for (std::size_t i = 0; i < connection.param_keys.size(); ++i)
+    // Flush at a revision boundary. Splitting one patch into two frames at the same sequence
+    // would cause a subscriber that already advanced its cursor to miss the second half.
+    if (connection.params_load_id != load_id_ || connection.params.size() + values.size() > 256)
+      flush_params(connection);
+    connection.params_load_id = load_id_;
+    for (const auto& [key, value] : values)
     {
-      if (connection.param_keys[i] == key)
+      const auto slot = std::find(connection.param_keys.begin(), connection.param_keys.end(), key);
+      if (slot != connection.param_keys.end())
+        connection.params[static_cast<std::size_t>(slot - connection.param_keys.begin())] = value;
+      else
       {
-        connection.params[i] = value;
-        replaced = true;
-        break;
+        connection.params.push_back(value);
+        connection.param_keys.push_back(key);
       }
     }
-    if (!replaced)
-    {
-      // A bounded wait list: past this many distinct values it is sent now rather than grown.
-      if (connection.params.size() >= 256)
-        flush_params(connection);
-      connection.params.push_back(value);
-      connection.param_keys.push_back(key);
-    }
+    if (sub.min_interval_ms == 0)
+      flush_params(connection);
   }
 }
 
@@ -1457,6 +1492,152 @@ int Daemon::subscription_timeout(int cap) const
   return timeout;
 }
 
+nlohmann::json Daemon::output_bypass_state() const
+{
+  const uint64_t rendered = bypass_rendered_.load(std::memory_order_acquire);
+  const uint64_t revision = rendered >> 5;
+  const bool dry = (rendered & 1) != 0;
+  const bool muted = (rendered & 4) != 0;
+  return {{"engine_run_id", engine_run_id_}, {"revision", bypass_revision_}, {"resolved_revision", revision},
+          {"requested", revision == bypass_revision_ ? dry : (bypass_requested_ || bypass_hold_connection_ != 0)},
+          {"latched", (rendered & 8) != 0}, {"held", (rendered & 16) != 0},
+          {"active", dry}, {"expired", (rendered & 2) != 0},
+          {"render_route", device_state() != DeviceState::Running ? "unknown" : muted ? "muted" : dry ? "dry" : "rig"}};
+}
+
+bool Daemon::release_output_hold()
+{
+  if (!bypass_commands_.push({bypass_revision_ + 1, 0, false, BypassCommand::Kind::Release}))
+    return false;
+  ++bypass_revision_;
+  bypass_hold_connection_ = 0;
+  bypass_hold_token_.clear();
+  return true;
+}
+
+nlohmann::json Daemon::effect_hold_state() const
+{
+  if (effect_hold_serial_ == 0)
+    return nullptr;
+  const auto receipt = effect_hold_result_.load(std::memory_order_acquire);
+  const auto result = receipt >> 3 == effect_hold_serial_
+                        ? static_cast<EffectHoldResult>(receipt & 7) : EffectHoldResult::Queued;
+  const bool releasing = effect_hold_cancelled_.load(std::memory_order_relaxed) == effect_hold_serial_;
+  const char* status = nullptr;
+  switch (result)
+  {
+  case EffectHoldResult::Queued: status = releasing ? "releasing" : "queued"; break;
+  case EffectHoldResult::Held: status = releasing ? "releasing" : "held"; break;
+  case EffectHoldResult::Expired: status = "expired"; break;
+  case EffectHoldResult::Stale: status = "stale_target"; break;
+  case EffectHoldResult::Released: status = "released"; break;
+  }
+  return {{"serial", effect_hold_serial_}, {"element", effect_hold_element_}, {"load_id", effect_hold_load_},
+          {"held", result == EffectHoldResult::Held}, {"status", status}};
+}
+
+std::string Daemon::handle_effect_hold(const std::string& id, const nlohmann::json& doc, Session& session)
+{
+  const bool press = doc.contains("hold"), release = doc.contains("release");
+  if (!press && !release)
+    return ok_response(id, {{"effect_hold", effect_hold_state()}});
+  if ((session.peer != PeerKind::Local && !session.loopback) || session.id == 0)
+    return error_response(id, "forbidden", "a momentary effect requires a persistent local connection");
+  const auto& token = doc[press ? "hold" : "release"];
+  if ((press && release) || !token.is_string() || token.get_ref<const std::string&>().empty() ||
+      token.get_ref<const std::string&>().size() > 128)
+    return error_response(id, "bad_request", "expected one momentary effect token");
+  if (release)
+  {
+    if (effect_hold_owner_ != session.id || effect_hold_token_ != token.get_ref<const std::string&>() ||
+        !doc.contains("if_load") || doc["if_load"] != effect_hold_load_.c_str())
+      return error_response(id, "stale_hold", "the release names a different press or load");
+    effect_hold_cancelled_.store(effect_hold_serial_, std::memory_order_release);
+    return ok_response(id, {{"effect_hold", effect_hold_state()}});
+  }
+
+  if (!doc.contains("if_load") || doc["if_load"] != load_id_.c_str() ||
+      !doc.contains("if_seq") || doc["if_seq"] != doc_seq_)
+    return error_response(id, "stale_target", "read the playing load and revision before holding an effect");
+  if (!doc.contains("element") || !doc["element"].is_string() || !doc.contains("deadline_ns") ||
+      !doc["deadline_ns"].is_number_unsigned())
+    return error_response(id, "bad_request", "an effect hold needs a block element and a press deadline");
+  if (device_state() != DeviceState::Running)
+    return error_response(id, "unavailable", "the audio device is not running");
+  const auto deadline = doc["deadline_ns"].get<uint64_t>();
+  if (deadline <= monotonic_raw_ns())
+    return error_response(id, "expired", "the effect hold's press deadline passed");
+  const auto receipt = effect_hold_result_.load(std::memory_order_acquire);
+  if (effect_hold_serial_ != 0 && (receipt >> 3 != effect_hold_serial_ ||
+      (receipt & 7) == static_cast<uint64_t>(EffectHoldResult::Held)))
+    return error_response(id, "busy", "another momentary effect is awaiting release");
+
+  const auto& element = doc["element"].get_ref<const std::string&>();
+  if (element.empty())
+    return error_response(id, "bad_request", "a momentary effect needs a nonempty element");
+  EffectHoldCommand command;
+  command.load = load_seq_;
+  command.graph = live_graph_revision_.load(std::memory_order_acquire);
+  command.deadline_ns = deadline;
+  for (std::size_t c = 0; c < current_document_.chains.size(); ++c)
+  {
+    const auto* slot = published_slots_[c];
+    if (!slot || !slot->plan)
+      continue;
+    const auto& nodes = slot->plan->nodes();
+    for (std::size_t n = 0; n < nodes.size(); ++n)
+    {
+      if (nodes[n].element != element && slot->plan->node_ids()[n] != element)
+        continue;
+      if (command.slot || !slot->plan->node_bypassable(n))
+        return error_response(id, "unsupported", "the hold needs one bypassable render node");
+      command.slot = slot;
+      command.generation = slot->generation;
+      command.chain = static_cast<uint32_t>(c);
+      command.node = static_cast<uint32_t>(n);
+    }
+  }
+  if (!command.slot)
+    return error_response(id, "target_unavailable", "the playing preset has no such effect");
+  command.serial = effect_hold_serial_ + 1;
+  if (!effect_holds_.push(command))
+    return error_response(id, "busy", "no room for the effect hold");
+  effect_hold_serial_ = command.serial;
+  effect_hold_owner_ = session.id;
+  effect_hold_element_ = element;
+  effect_hold_load_ = load_id_;
+  effect_hold_token_ = token.get<std::string>();
+  return ok_response(id, {{"effect_hold", effect_hold_state()}});
+}
+
+void Daemon::advance_effect_hold(DocRuntime& doc, const BackendInfo& info) noexcept
+{
+  effect_render_load_ = live_load_.load(std::memory_order_acquire);
+  EffectHoldCommand press;
+  const bool fresh = effect_holds_.pop(press);
+  if (!fresh && rendered_effect_hold_.serial == 0)
+    return;
+  const auto& target = fresh ? press : rendered_effect_hold_;
+  const auto& chain = doc.chains[target.chain];
+  auto result = EffectHoldResult::Held;
+  if (effect_hold_cancelled_.load(std::memory_order_acquire) == target.serial)
+    result = EffectHoldResult::Released;
+  else if (target.load != effect_render_load_ || target.graph != live_graph_revision_.load(std::memory_order_acquire) ||
+           chain.current != target.slot || chain.next || chain.current->generation != target.generation)
+    result = EffectHoldResult::Stale;
+  else if (fresh)
+  {
+    const auto frames = uint64_t{info.buffer_size} + info.period_size;
+    const auto output_ns = (frames * 1000000000 + info.sample_rate - 1) / info.sample_rate;
+    if (monotonic_raw_ns() + output_ns >= press.deadline_ns)
+      result = EffectHoldResult::Expired;
+  }
+  const auto receipt = (target.serial << 3) | static_cast<uint64_t>(result);
+  rendered_effect_hold_ = result == EffectHoldResult::Held ? target : EffectHoldCommand{};
+  if (fresh || result != EffectHoldResult::Held)
+    effect_hold_result_.store(receipt, std::memory_order_release);
+}
+
 nlohmann::json Daemon::state_snapshot()
 {
   nlohmann::json state;
@@ -1483,9 +1664,14 @@ nlohmann::json Daemon::state_snapshot()
   state["issues"] = std::move(issues);
   state["rig"] = current_rig_;
   state["name"] = current_name_;
+  state["load_id"] = load_id_;
   state["generation"] = generation_;
   state["audible_generation"] = active_document().adopted_generation.load();
   state["mute"] = mute_.load();
+  if (config_.require_guarded_rig_writes)
+    state["tuner"] = tuner_state();
+  state["output_bypass"] = output_bypass_state();
+  state["effect_hold"] = effect_hold_state();
   if (warm_enabled())
   {
     const nlohmann::json warm = warm_json();
@@ -1515,25 +1701,1265 @@ std::string Daemon::document_identity() const
 }
 
 void Daemon::note_replaced(const char* why, const std::string& before, const nlohmann::json& origin,
-                           uint64_t origin_id)
+                           uint64_t origin_id, bool activation, uint64_t edit_position)
 {
-  if (!before.empty() && before == document_identity())
+  if (!activation && !edit_position && !before.empty() && before == document_identity())
     return; // a fixed point: nothing changed, so nothing moves and nobody is told
+  if (activation)
+  {
+    load_id_ = engine_run_id_ + ":" + std::to_string(++load_seq_);
+    live_load_.store(load_seq_, std::memory_order_release);
+  }
+  live_graph_revision_.fetch_add(1, std::memory_order_release);
+  live_controls_.clear();
   ++doc_seq_;
+  emit_replacement(why, origin, origin_id, edit_position);
+}
+
+void Daemon::emit_replacement(const char* why, const nlohmann::json& origin, uint64_t origin_id,
+                              uint64_t edit_position)
+{
   nlohmann::json frame;
   frame["event"] = "rig.replaced";
   frame["seq"] = doc_seq_;
+  frame["load_id"] = load_id_;
   frame["generation"] = generation_;
   frame["why"] = why;
   frame["origin"] = origin;
   frame["rig"] = current_rig_;
   frame["source"] = current_source_;
   frame["name"] = current_name_;
+  if (edit_position)
+    frame["edit_position"] = edit_position;
   nlohmann::json slim = frame;
   frame["document"] = current_document_.chains.empty()
                         ? nlohmann::json()
                         : nlohmann::json::parse(graph::document_to_json(current_document_));
   emit_event("rig", frame, origin_id, slim);
+}
+
+std::string Daemon::live_permit(const std::string& id, const nlohmann::json& doc, Session& session)
+{
+  if (!doc.contains("if_load") || doc["if_load"] != load_id_)
+    return error_response(id, "stale_load", "read the current rig load before obtaining a permit");
+  if (!doc.contains("if_seq") || !doc["if_seq"].is_number_unsigned() || doc["if_seq"] != doc_seq_)
+    return error_response(id, "conflict", "read the current document revision before obtaining a permit");
+  const auto ttl = doc.find("ttl_ms");
+  if (ttl == doc.end() || !ttl->is_number_unsigned() || *ttl == 0 || *ttl > 1000)
+    return error_response(id, "bad_request", "'ttl_ms' must be 1 to 1000");
+  const Session::LivePermit permit{++live_ticket_, load_seq_, live_graph_revision_.load(std::memory_order_relaxed),
+                                  visible_authority_, doc_seq_, mute_revision_, tuner_revision_,
+                                  std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(ttl->get<unsigned>())};
+  if (session.permits.size() == 16)
+    session.permits.pop_front();
+  session.permits.push_back(permit);
+  return ok_response(id, {{"permit", permit.id}, {"load_id", load_id_}, {"seq", doc_seq_}});
+}
+
+nlohmann::json Daemon::live_outcome(uint64_t connection, uint64_t request) const
+{
+  if (pending_output_change_ && pending_output_change_->reply["connection"] == connection && pending_output_change_->reply["request"] == request)
+    return pending_output_change_->reply;
+  if (live_document_ && !live_document_->finished && live_document_->reply["connection"] == connection &&
+      live_document_->reply["request"] == request)
+    return live_document_->reply;
+  for (const LiveEdit& pending : live_pending_)
+    if (pending.reply["connection"] == connection && pending.reply["request"] == request)
+      return pending.reply;
+  for (auto it = live_results_.rbegin(); it != live_results_.rend(); ++it)
+    if ((*it)["connection"] == connection && (*it)["request"] == request)
+      return *it;
+  return nullptr;
+}
+
+std::string Daemon::live_outcomes(const std::string& id, const nlohmann::json& doc) const
+{
+  if (!doc.contains("engine_run_id") || doc["engine_run_id"] != engine_run_id_)
+    return error_response(id, "stale_run", "the outcome belongs to a different engine run");
+  if (doc.contains("after"))
+  {
+    if (!doc["after"].is_number_unsigned())
+      return error_response(id, "bad_request", "'after' must be an outcome cursor");
+    const uint64_t after = doc["after"].get<uint64_t>();
+    if (after > live_cursor_ || (!live_results_.empty() && after + 1 < live_results_.front()["cursor"]))
+      return error_response(id, "outcome_gap", "the requested outcomes are outside the retained range");
+    auto results = nlohmann::json::array();
+    for (const auto& result : live_results_)
+      if (result["cursor"] > after)
+        results.push_back(result);
+    return ok_response(id, {{"results", std::move(results)}, {"cursor", live_cursor_}});
+  }
+  if (!doc.contains("connection") || !doc["connection"].is_number_unsigned() ||
+      !doc.contains("request") || !doc["request"].is_number_unsigned())
+    return error_response(id, "bad_request", "supply an outcome cursor or the connection and request numbers");
+  const auto result = live_outcome(doc["connection"].get<uint64_t>(), doc["request"].get<uint64_t>());
+  return result.is_null() ? error_response(id, "outcome_unknown", "the request result is unavailable")
+                          : ok_response(id, result);
+}
+
+std::string Daemon::edit_feed(const std::string& id, const std::string& method, const nlohmann::json& doc,
+                              const Session& session)
+{
+  if (session.peer != PeerKind::Local && !session.loopback)
+    return error_response(id, "forbidden", "the applied edit feed requires a local control connection");
+  if (!config_.retain_edit_outcomes)
+    return error_response(id, "unavailable", "retention of applied edit outcomes is disabled");
+  if (!doc.contains("engine_run_id") || doc["engine_run_id"] != engine_run_id_)
+    return error_response(id, "stale_run", "the edit feed belongs to a different engine run");
+
+  if (method == "rig.edit.bind")
+  {
+    if (!doc.contains("if_load") || doc["if_load"] != load_id_ || current_document_.chains.empty())
+      return error_response(id, "stale_load", "bind the identity to the selected rig load");
+    if (!doc.contains("seq") || !doc["seq"].is_number_unsigned() || doc["seq"] != doc_seq_)
+      return error_response(id, "conflict", "bind the identity against the observed document");
+    const auto identity = doc.find("preset_id");
+    if (identity == doc.end() || !identity->is_string() || identity->get_ref<const std::string&>().empty() ||
+        identity->get_ref<const std::string&>().size() > 128)
+      return error_response(id, "bad_request", "'preset_id' must be a nonempty opaque string of up to 128 bytes");
+    const auto graph_revision = live_graph_revision_.load(std::memory_order_relaxed);
+    if (edit_preset_graph_revision_ == graph_revision && !edit_preset_id_.empty() && *identity != edit_preset_id_)
+      return error_response(id, "conflict", "the active graph is already bound to a different identity");
+    if (edit_preset_graph_revision_ != graph_revision)
+      edit_preset_graph_position_ = 0;
+    edit_preset_id_ = identity->get<std::string>();
+    edit_preset_graph_revision_ = graph_revision;
+    return ok_response(id, {{"graph_revision", graph_revision}, {"load_id", load_id_}});
+  }
+
+  const bool acknowledge = method == "rig.edit.ack";
+  const char* key = acknowledge ? "through" : "after";
+  const auto position = doc.find(key);
+  if (acknowledge || position != doc.end())
+  {
+    if (position == doc.end() || !position->is_number_unsigned())
+      return error_response(id, "bad_request", std::string("'") + key + "' must be an edit feed position");
+    if (*position > edit_feed_cursor_)
+      return error_response(id, "outcome_gap", "the position is past the end of the edit feed");
+  }
+  if (acknowledge)
+  {
+    const uint64_t through = position->get<uint64_t>();
+    while (edit_feed_ack_ < through)
+    {
+      edit_feed_document_bytes_ -= edit_feed_.front().document_bytes;
+      edit_feed_.pop_front();
+      ++edit_feed_ack_;
+    }
+    return ok_response(id, {{"acknowledged", edit_feed_ack_}});
+  }
+
+  uint64_t after = position == doc.end() ? edit_feed_ack_ : position->get<uint64_t>();
+  if (after < edit_feed_ack_)
+    return error_response(id, "outcome_gap", "the position was already acknowledged");
+  auto records = nlohmann::json::array();
+  // A Unix reply is one packet. Large effects remain readable over authenticated loopback TCP.
+  constexpr std::size_t unix_page_budget = 128u << 10;
+  std::size_t page_bytes = 0;
+  for (std::size_t offset = after - edit_feed_ack_; offset < edit_feed_.size() && records.size() < 8; ++offset)
+  {
+    const auto& record = edit_feed_[offset].record;
+    if (session.peer == PeerKind::Local)
+    {
+      const auto bytes = record.dump().size() + 1;
+      if (bytes + page_bytes > unix_page_budget)
+      {
+        if (records.empty())
+          return error_response(id, "reply_too_large", "read this edit outcome over loopback TCP");
+        break;
+      }
+      page_bytes += bytes;
+    }
+    records.push_back(record);
+    ++after;
+  }
+  return ok_response(id, {{"engine_run_id", engine_run_id_}, {"records", std::move(records)}, {"through", after},
+                          {"acknowledged", edit_feed_ack_}, {"head", edit_feed_cursor_}});
+}
+
+bool Daemon::recall_covers_edits(const graph::Document& candidate, const nlohmann::json& guard) const
+{
+  const auto working_scope = guard.value("working_scope", std::string());
+  const auto identity_of = [](std::string_view scope) { return scope.substr(0, scope.find(':')); };
+  std::string file_id;
+  if (working_scope.empty() && !candidate.meta.empty())
+  {
+    const auto meta = nlohmann::json::parse(candidate.meta, nullptr, false);
+    const auto identity = meta.find(guard["identity_key"].get_ref<const std::string&>());
+    if (identity != meta.end() && identity->is_string())
+      file_id = identity->get<std::string>();
+  }
+  const std::string_view identity = working_scope.empty() ? std::string_view(file_id) : identity_of(working_scope);
+  const auto matches = [&](const std::string& scope, const std::string& name) {
+    return identity.empty() || scope.empty() ? name == candidate.name : identity_of(scope) == identity;
+  };
+
+  // The control thread has already drained visible outcomes. A renderer handoff which is still
+  // outstanding can add a newer edit to this preset without another control request.
+  for (const auto& pending : live_pending_)
+    if (pending.retain && matches(pending.preset_id, pending.rig_name))
+      return false;
+  if (live_document_ && !live_document_->finished && !live_document_->preset_id.empty() &&
+      matches(live_document_->preset_id, live_document_->prepared.name))
+    return false;
+
+  const auto through = guard.value("through", uint64_t{0});
+  bool structural = false;
+  bool different_scope = false;
+  for (const auto& entry : edit_feed_)
+  {
+    const auto& record = entry.record;
+    const auto& scope = record["preset_id"].get_ref<const std::string&>();
+    if (!matches(scope, record["rig"].get_ref<const std::string&>()))
+      continue;
+    if (working_scope.empty() || record["position"].get<uint64_t>() > through)
+      return false;
+    structural |= record.contains("document_edit") || record.contains("graph_position");
+    different_scope |= scope != working_scope;
+  }
+  // The local consumer has verified the complete prefix against the working document. A structural
+  // edit can change its graph digest while leaving the stable preset identity intact.
+  return structural || !different_scope;
+}
+
+std::string Daemon::queue_live_edit(const std::string& id, const nlohmann::json& doc, Session& session,
+                                   const std::vector<PlanCommand>& commands, nlohmann::json changes)
+{
+  const auto& live = doc["live"];
+  if (!doc.contains("if_load"))
+    return error_response(id, "bad_request", "a live edit must name the load it targets");
+  if (!live.is_object() || !live.contains("request") || !live["request"].is_number_unsigned() ||
+      live["request"] == 0 || (live.contains("physical") && !live["physical"].is_boolean()))
+    return error_response(id, "bad_request", "live edits need a positive request number");
+  const uint64_t request = live["request"].get<uint64_t>();
+  session.last_live_request = request;
+  const bool physical = live.value("physical", false);
+  if (physical && session.peer != PeerKind::Local && !session.loopback)
+    return error_response(id, "forbidden", "physical input requires a local control connection");
+  const bool retain = config_.retain_edit_outcomes && !physical;
+  if (retain && edit_feed_.size() + edit_feed_reserved_ >= edit_feed_capacity)
+    return error_response(id, "busy", "the applied edit feed is awaiting durable storage");
+  if (live_pending_.size() >= (physical ? live_capacity : live_capacity / 2))
+    return error_response(id, "busy", "no room for a live parameter handoff");
+  if (live_dispatches_ + commands.size() > (physical ? live_dispatch_capacity : live_dispatch_capacity / 2))
+    return error_response(id, "busy", "no room for all of the live parameter dispatches");
+  if (device_state() != DeviceState::Running)
+    return error_response(id, "unavailable", "the audio device is not running");
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto graph_revision = live_graph_revision_.load(std::memory_order_relaxed);
+  if (retain && (edit_preset_graph_revision_ != graph_revision || edit_preset_id_.empty()))
+    return error_response(id, "busy", "the current preset is awaiting its recovery binding");
+  auto expires = std::chrono::steady_clock::time_point::max();
+  uint64_t permit_authority = 0;
+  if (!physical)
+  {
+    if (!live.contains("permit") || !live["permit"].is_number_unsigned() ||
+        !live.contains("gesture") || !live["gesture"].is_number_unsigned() || live["gesture"] == 0 ||
+        !live.contains("sample") || !live["sample"].is_number_unsigned() || live["sample"] == 0 ||
+        !live.contains("begin") || !live["begin"].is_boolean())
+      return error_response(id, "bad_request", "an app sample needs a permit, gesture, sample and begin flag");
+    const auto permit_id = live["permit"].get<uint64_t>();
+    const auto permit = std::find_if(session.permits.begin(), session.permits.end(), [permit_id](const auto& entry) {
+      return entry.id == permit_id;
+    });
+    if (permit == session.permits.end() || permit->load != load_seq_ ||
+        permit->graph_revision != graph_revision || now >= permit->expires)
+      return error_response(id, "expired", "the live edit's permit expired");
+    expires = permit->expires;
+    permit_authority = permit->authority;
+  }
+
+  std::vector<LiveTarget> targets;
+  std::array<LiveChainUpdates, kMaxChains> chains;
+  for (const auto& command : commands)
+  {
+    const char* peer;
+    const auto param = command.slot->plan->param_authority(command.node, command.param, peer);
+    targets.push_back({command.chain, command.node, param});
+    auto& group = chains[command.chain];
+    group.slot = command.slot;
+    group.chain = command.chain;
+    group.generation = command.generation;
+    group.updates.push_back({command.node, command.param, command.value});
+  }
+  std::sort(targets.begin(), targets.end());
+  if (std::adjacent_find(targets.begin(), targets.end()) != targets.end())
+    return error_response(id, "bad_request", "two values in the batch set the same rendered control");
+
+  const auto new_count = std::count_if(targets.begin(), targets.end(), [&](const auto& target) {
+    return !live_controls_.contains(target);
+  });
+  if (new_count != 0 && live_controls_.size() + static_cast<std::size_t>(new_count) > (physical ? 1024 : 896))
+    return error_response(id, "busy", "the active load has too many live controls");
+  std::vector<std::shared_ptr<LiveControl>> controls;
+  for (const auto& target : targets)
+  {
+    const auto found = live_controls_.find(target);
+    controls.push_back(found == live_controls_.end() ? std::make_shared<LiveControl>() : found->second);
+  }
+  std::shared_ptr<LiveGesture> gesture;
+  bool begins = physical;
+  if (!physical)
+  {
+    const auto gesture_id = live["gesture"].get<uint64_t>();
+    const auto sample = live["sample"].get<uint64_t>();
+    gesture = controls.front()->gesture;
+    if (gesture && gesture->owner == session.id && gesture->id == gesture_id)
+    {
+      if (gesture->interrupted || gesture->targets != targets || sample <= gesture->sample)
+        return error_response(id, "superseded", "the gesture lost its targets or already has a newer sample");
+      gesture->sample = sample;
+    }
+    else
+    {
+      const bool can_claim = std::all_of(controls.begin(), controls.end(), [&](const auto& control) {
+        const auto& previous = control->gesture;
+        const bool same_owner = previous && !previous->interrupted && previous->owner == session.id;
+        return same_owner || permit_authority >= control->authority;
+      });
+      if (!live["begin"].get<bool>() || gesture_id <= session.last_live_gesture || !can_claim)
+        return error_response(id, "superseded", "begin a new gesture from confirmed control state");
+      gesture = std::make_shared<LiveGesture>(LiveGesture{targets, session.id, gesture_id, sample});
+      session.last_live_gesture = gesture_id;
+      begins = true;
+    }
+  }
+
+  if (live_document_ && live_document_->handed_off && live_document_->selection && !physical)
+    return error_response(id, "busy", "a preset selection is awaiting its renderer outcome");
+  if (live_document_ && live_document_->handed_off && !live_document_->selection)
+  {
+    LiveClaim expected = LiveClaim::Pending;
+    if (!live_document_->claim.compare_exchange_strong(expected, LiveClaim::Superseded,
+                                                        std::memory_order_relaxed) && expected == LiveClaim::Applying)
+      return error_response(id, "busy", "a document edit is being adopted");
+  }
+
+  LiveEdit& edit = live_pending_.emplace_back();
+  for (auto& group : chains)
+  {
+    if (group.updates.empty())
+      continue;
+    std::stable_sort(group.updates.begin(), group.updates.end(), [](const auto& a, const auto& b) {
+      return a.node < b.node;
+    });
+    edit.chains.push_back(std::move(group));
+  }
+  edit.controls = std::move(controls);
+  edit.dispatch_count = commands.size();
+  edit.load = load_seq_;
+  edit.graph_revision = graph_revision;
+  edit.expires = expires;
+  edit.retain = retain;
+  if (retain)
+  {
+    ++edit_feed_reserved_;
+    edit.rig_name = current_name_;
+    edit.preset_id = edit_preset_id_;
+    edit.graph_position = edit_preset_graph_position_;
+  }
+  auto reply = nlohmann::json{{"connection", session.id}, {"request", request}, {"status", "queued"},
+                             {"load_id", load_id_}, {"class", physical ? "performance" : "edit"}};
+  edit.reply = reply;
+  for (auto& change : changes)
+  {
+    change["origin"]["class"] = reply["class"];
+    if (!physical)
+      change["origin"]["gesture"] = live["gesture"];
+  }
+  edit.changes = std::move(changes);
+  live_dispatches_ += edit.dispatch_count;
+  const uint64_t authority = begins ? ++live_authority_ : 0;
+  for (std::size_t i = 0; i < targets.size(); ++i)
+  {
+    const auto& control = edit.controls[i];
+    if (auto* pending = control->pending)
+    {
+      LiveClaim expected = LiveClaim::Pending;
+      pending->claim.compare_exchange_strong(expected, LiveClaim::Superseded, std::memory_order_relaxed);
+    }
+    if (begins)
+    {
+      if (control->gesture)
+        control->gesture->interrupted = true;
+      control->gesture = gesture;
+      control->authority = authority;
+    }
+    control->pending = &edit;
+    edit.authority = std::max(edit.authority, control->authority);
+    live_controls_.try_emplace(targets[i], control);
+  }
+  // The pending count includes every entry on this ring plus already popped entries. Admission
+  // reserves a place before publication, and only this thread adds to either container.
+  live_commands_.push(&edit);
+  return ok_response(id, reply);
+}
+
+void Daemon::drain_live_edits(DocRuntime& doc, std::chrono::steady_clock::time_point block_start,
+                             const BackendInfo& info) noexcept
+{
+  LiveEdit* edit = nullptr;
+  if (!live_commands_.pop(edit))
+    return;
+  // Budget one whole output buffer plus the render period. Playback phase and device failures
+  // are reported separately. The null backend exercises the same guarded handoff.
+  const auto frames = uint64_t{info.buffer_size} + info.period_size;
+  const auto budget = std::chrono::nanoseconds((frames * 1000000000 + info.sample_rate - 1) / info.sample_rate);
+  const auto output_by = block_start + budget;
+  for (std::size_t count = 0;;)
+  {
+    const auto outcome = adopt_live_edit(doc, *edit, budget, output_by);
+    edit->block = blocks_.load(std::memory_order_relaxed) + 1;
+    edit->result.store(outcome, std::memory_order_release);
+    if (++count == live_capacity || !live_commands_.pop(edit))
+      break;
+  }
+}
+
+Daemon::LiveResult Daemon::adopt_live_edit(DocRuntime& doc, LiveEdit& edit, std::chrono::nanoseconds budget,
+                                         std::chrono::steady_clock::time_point output_by) noexcept
+{
+  if (edit.load != live_load_.load(std::memory_order_acquire))
+    return LiveResult::StaleLoad;
+  if (edit.graph_revision != live_graph_revision_.load(std::memory_order_acquire))
+    return LiveResult::TargetUnavailable;
+  if (edit.claim.load(std::memory_order_relaxed) == LiveClaim::Superseded)
+    return LiveResult::Superseded;
+  if (output_by >= edit.expires)
+    return LiveResult::Expired;
+
+  // Look up each slot in the render-owned document before dereferencing it. Verify all groups
+  // before changing any plan, including a group on a chain whose pending slot went away.
+  std::array<PlanSlot*, kMaxChains> slots{};
+  for (const auto& group : edit.chains)
+  {
+    const auto& chain = doc.chains[group.chain];
+    auto* slot = chain.current == group.slot ? chain.current : chain.next;
+    if (!slot || slot != group.slot || slot->generation != group.generation ||
+        !slot->plan->check_params(group.updates))
+      return LiveResult::TargetUnavailable;
+    slots[group.chain] = slot;
+  }
+  if (std::chrono::steady_clock::now() + budget >= edit.expires)
+    return LiveResult::Expired;
+
+  // A physical movement or newer sample on any member can win this claim for the whole edit.
+  LiveClaim expected = LiveClaim::Pending;
+  if (!edit.claim.compare_exchange_strong(expected, LiveClaim::Applying, std::memory_order_relaxed))
+    return LiveResult::Superseded;
+
+  for (const auto& group : edit.chains)
+    for (const auto& update : group.updates)
+      slots[group.chain]->plan->set_param(update.node, update.param, update.value);
+  params_applied_.fetch_add(edit.dispatch_count, std::memory_order_relaxed);
+  return LiveResult::Applied;
+}
+
+const char* Daemon::live_result_name(LiveResult result)
+{
+  switch (result)
+  {
+  case LiveResult::Applied: return "applied";
+  case LiveResult::Expired: return "expired";
+  case LiveResult::Superseded: return "superseded";
+  case LiveResult::StaleLoad: return "stale_load";
+  case LiveResult::TargetUnavailable: return "target_unavailable";
+  case LiveResult::Pending: return "queued";
+  }
+  return "target_unavailable";
+}
+
+void Daemon::record_live_outcome(nlohmann::json reply)
+{
+  reply["cursor"] = ++live_cursor_;
+  if (std::any_of(clients_.begin(), clients_.end(), [](const Connection& client) {
+        return client.session.subscription.outcomes;
+      }))
+  {
+    auto frame = reply;
+    frame["event"] = "rig.live.outcome";
+    emit_event("outcomes", frame, 0);
+  }
+  if (live_results_.size() == 256)
+    live_results_.pop_front();
+  live_results_.push_back(std::move(reply));
+}
+
+std::string Daemon::queue_live_output(const std::string& id, const nlohmann::json& doc, Session& session,
+                                    nlohmann::json origin, int chain, bool muted, bool panic,
+                                    std::optional<bool> tuner_on)
+{
+  const auto& live = doc["live"];
+  if (!live.is_object() || !live.contains("request") || !live["request"].is_number_unsigned() ||
+      live["request"] == 0 || !live.contains("permit") || !live["permit"].is_number_unsigned())
+    return error_response(id, "bad_request", "a guarded output change needs a request number and permit");
+  const auto request = live["request"].get<uint64_t>();
+  if (request <= session.last_live_request)
+  {
+    auto outcome = live_outcome(session.id, request);
+    return outcome.is_null() ? error_response(id, "outcome_unknown", "the request result is unavailable")
+                             : ok_response(id, outcome);
+  }
+  const auto revision = doc.find("if_mute_revision");
+  if (revision != doc.end())
+  {
+    if (tuner_on || panic || chain >= 0 || !revision->is_number_unsigned() ||
+        !doc.contains("engine_run_id") || !doc["engine_run_id"].is_string())
+      return error_response(id, "bad_request", "conditional master mute needs a live request, run ID and revision");
+    if (doc["engine_run_id"] != engine_run_id_ || *revision != master_mute_revision_)
+      return error_response(id, "conflict", "the master mute has moved on");
+  }
+  if (auto expected_tuner = doc.find("if_tuner_revision"); expected_tuner != doc.end())
+  {
+    if (!tuner_on || !expected_tuner->is_number_unsigned())
+      return error_response(id, "bad_request", "conditional tuner control needs a tuner revision");
+    if (*expected_tuner != (tuner_flags_.load(std::memory_order_acquire) >> 2))
+      return error_response(id, "conflict", "the pedal tuner has moved on");
+  }
+  const auto permit_id = live["permit"].get<uint64_t>();
+  const auto permit = std::find_if(session.permits.begin(), session.permits.end(),
+                                  [permit_id](const auto& issued) { return issued.id == permit_id; });
+  if (permit == session.permits.end() || std::chrono::steady_clock::now() >= permit->expires)
+    return error_response(id, "expired", "the output permit has expired");
+  const auto dismiss = live.find("dismiss");
+  const bool closing_open = dismiss != live.end();
+  const bool preempting_restore = panic && pending_output_change_ && pending_output_change_->conditional_unmute;
+  // A fresh panic permit can predate the restore's admission. Only that one
+  // pending revision may be skipped, and only if the renderer has not claimed it.
+  const bool permit_precedes_restore = preempting_restore && permit->mute_revision == mute_revision_ - 1;
+  nlohmann::json opening;
+  if (closing_open)
+  {
+    if (!tuner_on || *tuner_on || !dismiss->is_number_unsigned() || *dismiss == 0 || *dismiss >= request)
+      return error_response(id, "bad_request", "a tuner dismissal needs the earlier open request");
+    opening = live_outcome(session.id, dismiss->get<uint64_t>());
+    if (!opening.is_object() || opening.value("opened_tuner", false) == false ||
+        opening["tuner_revision"] != tuner_revision_ || opening["permit"] != permit_id)
+      return error_response(id, "conflict", "the tuner open has lost its scope");
+  }
+  else if (tuner_on ? permit->tuner_revision != tuner_revision_
+                    : permit->mute_revision != mute_revision_ && !permit_precedes_restore)
+    return error_response(id, "conflict", "the output control has moved on");
+  if (device_state() != DeviceState::Running)
+    return error_response(id, "busy", "the output is not ready for another change");
+  const uint64_t graph = live_graph_revision_.load(std::memory_order_acquire);
+  if (chain >= 0 && (!doc.contains("if_load") || doc["if_load"] != load_id_ ||
+                     permit->load != load_seq_ || permit->graph_revision != graph))
+    return error_response(id, "stale_load", "read the current chain before muting it");
+  const PlanSlot* slot = chain >= 0 && static_cast<std::size_t>(chain) < published_slots_.size() ?
+                           published_slots_[static_cast<std::size_t>(chain)] : nullptr;
+  if (chain >= 0 && !slot)
+    return error_response(id, "target_unavailable", "the chain is not ready");
+
+  auto change = std::make_unique<LiveOutputChange>();
+  change->expires = permit->expires;
+  if (live.contains("deadline_ns"))
+  {
+    if (session.peer != PeerKind::Local && !session.loopback)
+      return error_response(id, "forbidden", "trigger deadlines require a local control connection");
+    if (!live["deadline_ns"].is_number_unsigned())
+      return error_response(id, "bad_request", "'deadline_ns' must be an unsigned monotonic timestamp");
+    const auto now = monotonic_raw_ns();
+    const auto deadline = live["deadline_ns"].get<uint64_t>();
+    if (deadline <= now)
+      return error_response(id, "expired", "the output trigger is too old");
+    const auto remaining = std::min(deadline - now, uint64_t{1000000000});
+    change->expires = std::min(change->expires, std::chrono::steady_clock::now() + std::chrono::nanoseconds(remaining));
+  }
+  change->load = load_seq_;
+  change->graph = graph;
+  change->content = active_document().content.load(std::memory_order_acquire);
+  change->chain = chain;
+  change->slot = slot;
+  change->muted = muted;
+  change->conditional_unmute = revision != doc.end() && !muted;
+  change->tuner_on = tuner_on;
+  change->origin = std::move(origin);
+  change->reply = {{"connection", session.id}, {"request", request}, {"status", "queued"},
+                   {"load_id", load_id_}, {"operation", tuner_on ? "tuner" : panic ? "panic" : "mute"},
+                   {"requested_mute", muted}};
+  if (chain >= 0)
+    change->reply["chain"] = doc["chain"];
+  if (pending_output_change_)
+  {
+    auto* expected = pending_output_change_.get();
+    const bool cancelling_open = closing_open && expected->reply["request"] == *dismiss &&
+                                 expected->reply["connection"] == session.id;
+    if ((!cancelling_open && !preempting_restore) ||
+        !output_change_handoff_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel))
+      return error_response(id, "busy", "the output is not ready for another change");
+    auto cancelled = std::move(pending_output_change_->reply);
+    pending_output_change_.reset();
+    cancelled["status"] = "superseded";
+    record_live_outcome(std::move(cancelled));
+    if (cancelling_open)
+      opening["status"] = "superseded";
+  }
+  session.last_live_request = request;
+  if (tuner_on)
+  {
+    change->tuner_revision = ++tuner_revision_;
+    change->reply["tuner_revision"] = change->tuner_revision;
+    if (*tuner_on && !live.contains("deadline_ns") && !(tuner_flags_.load(std::memory_order_acquire) & 1))
+    {
+      change->reply["opened_tuner"] = true;
+      change->reply["permit"] = permit_id;
+    }
+  }
+  else
+  {
+    ++mute_revision_;
+    if (chain < 0)
+      change->reply["previous_mute"] = mute_.load();
+  }
+  if (closing_open && opening["status"] != "applied")
+  {
+    change->reply["status"] = "applied";
+    change->reply["tuner"] = tuner_state();
+    const auto response = ok_response(id, change->reply);
+    record_live_outcome(std::move(change->reply));
+    return response;
+  }
+  pending_output_change_ = std::move(change);
+  output_change_handoff_.store(pending_output_change_.get(), std::memory_order_release);
+  return ok_response(id, pending_output_change_->reply);
+}
+
+nlohmann::json Daemon::tuner_state(bool reading) const
+{
+  const auto flags = tuner_flags_.load(std::memory_order_acquire);
+  const bool on = (flags & 1) != 0;
+  const bool muted = (flags & 2) != 0;
+  nlohmann::json state{{"on", on}, {"muted", muted}, {"revision", flags >> 2}, {"engine_run_id", engine_run_id_}};
+  if (reading && on && device_state() == DeviceState::Running)
+  {
+    const auto data = tuner_input_.describe();
+    if (!data.empty() && flags == tuner_flags_.load(std::memory_order_acquire))
+    {
+      state["reading"] = nlohmann::json::parse(data);
+      state["reading"]["mute"] = muted;
+    }
+  }
+  return state;
+}
+
+void Daemon::adopt_live_output(DocRuntime& doc, const BackendInfo& info) noexcept
+{
+  if (!output_change_handoff_.load(std::memory_order_relaxed))
+    return;
+  auto* change = output_change_handoff_.exchange(nullptr, std::memory_order_acq_rel);
+  if (!change)
+    return;
+  const auto frames = uint64_t{info.buffer_size} + info.period_size;
+  const auto budget = std::chrono::nanoseconds((frames * 1000000000 + info.sample_rate - 1) / info.sample_rate);
+  auto outcome = LiveResult::Applied;
+  if (std::chrono::steady_clock::now() + budget >= change->expires)
+    outcome = LiveResult::Expired;
+  else if (change->tuner_on)
+  {
+    const auto before = tuner_flags_.load(std::memory_order_relaxed);
+    if (*change->tuner_on && !(before & 1))
+      tuner_input_.reset();
+    tuner_flags_.store((change->tuner_revision << 2) | (change->muted ? 2u : 0u) |
+                       (*change->tuner_on ? 1u : 0u), std::memory_order_release);
+  }
+  else if (change->chain < 0)
+    mute_.store(change->muted);
+  else if (change->load != live_load_.load(std::memory_order_acquire) ||
+           change->graph != live_graph_revision_.load(std::memory_order_acquire) ||
+           change->content != doc.content.load(std::memory_order_acquire) ||
+           change->chain >= doc.chain_count.load(std::memory_order_relaxed) ||
+           doc.chains[static_cast<std::size_t>(change->chain)].current != change->slot ||
+           doc.chains[static_cast<std::size_t>(change->chain)].next)
+    outcome = LiveResult::StaleLoad;
+  else
+    doc.chains[static_cast<std::size_t>(change->chain)].mute.store(change->muted);
+  change->block = blocks_.load(std::memory_order_relaxed) + 1;
+  change->result.store(outcome, std::memory_order_release);
+}
+
+void Daemon::publish_live_output()
+{
+  if (!pending_output_change_)
+    return;
+  auto outcome = pending_output_change_->result.load(std::memory_order_acquire);
+  if (outcome == LiveResult::Pending)
+  {
+    auto* expected = pending_output_change_.get();
+    if (std::chrono::steady_clock::now() < expected->expires ||
+        !output_change_handoff_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel))
+      return;
+    outcome = LiveResult::Expired;
+  }
+  auto reply = std::move(pending_output_change_->reply);
+  reply["status"] = live_result_name(outcome);
+  if (pending_output_change_->block)
+    reply["block"] = pending_output_change_->block;
+  if (outcome == LiveResult::Applied)
+  {
+    nlohmann::json event{{"origin", pending_output_change_->origin}};
+    if (pending_output_change_->tuner_on)
+    {
+      reply["tuner"] = tuner_state();
+      event["event"] = "engine.tuner";
+      event["tuner"] = reply["tuner"];
+    }
+    else
+    {
+      reply["mute"] = pending_output_change_->muted;
+      if (pending_output_change_->chain < 0)
+        reply["mute_revision"] = ++master_mute_revision_;
+      event["event"] = "engine.mute";
+      event["mute"] = pending_output_change_->muted;
+      if (reply.contains("chain"))
+        event["chain"] = reply["chain"];
+      if (reply["operation"] == "panic")
+        event["panic"] = true;
+    }
+    emit_event("state", event, reply["connection"].get<uint64_t>());
+  }
+  record_live_outcome(std::move(reply));
+  pending_output_change_.reset();
+}
+
+void Daemon::publish_live_outcomes()
+{
+  while (!live_pending_.empty())
+  {
+    LiveEdit& edit = live_pending_.front();
+    const auto outcome = edit.result.load(std::memory_order_acquire);
+    if (outcome == LiveResult::Pending)
+      break;
+    auto reply = std::move(edit.reply);
+    reply["status"] = live_result_name(outcome);
+    reply["block"] = edit.block;
+    visible_authority_ = std::max(visible_authority_, edit.authority);
+    live_dispatches_ -= edit.dispatch_count;
+    for (const auto& control : edit.controls)
+      if (control->pending == &edit)
+        control->pending = nullptr;
+    if (edit.retain)
+      --edit_feed_reserved_;
+
+    if (outcome == LiveResult::Applied)
+    {
+      if (edit.retain)
+        ++edit_feed_cursor_;
+      const bool current = edit.load == load_seq_;
+      if (current)
+      {
+        reply["seq"] = ++doc_seq_;
+        ++live_document_revision_;
+      }
+      std::vector<std::pair<std::string, nlohmann::json>> values;
+      for (auto& change : edit.changes)
+      {
+        if (edit.retain)
+          change["edit_position"] = edit_feed_cursor_;
+        if (!current)
+          continue;
+        const auto& chain_id = change["chain"].get_ref<const std::string&>();
+        const auto chain_index = static_cast<std::size_t>(find_chain(chain_id));
+        const auto node = change["node"].get<std::string>();
+        const auto param = change["param"].get<std::string>();
+        for (auto* document : {&current_document_, &current_resolved_})
+        {
+          if (chain_index >= document->chains.size())
+            continue;
+          for (auto& spec : document->chains[chain_index].graph.nodes)
+            if (spec.id == node)
+            {
+              if (change.contains("remove_param"))
+                spec.params.erase(change["remove_param"].get<std::string>());
+              spec.params[param] = change["value"].get<double>();
+              break;
+            }
+        }
+        change["seq"] = doc_seq_;
+        values.emplace_back(chain_id + "\n" + change["address"].dump() + "\n" + param, change);
+      }
+      const char* field = edit.changes.size() == 1 ? "change" : "changes";
+      reply[field] = edit.changes.size() == 1 ? std::move(edit.changes.front()) : std::move(edit.changes);
+      if (edit.retain)
+      {
+        nlohmann::json record{{"position", edit_feed_cursor_}, {"load_id", reply["load_id"]},
+                              {"graph_revision", edit.graph_revision}, {"rig", edit.rig_name},
+                              {"request", reply["request"]}, {"connection", reply["connection"]},
+                              {"block", edit.block}, {"class", "edit"}, {field, reply[field]}};
+        if (current)
+          record["seq"] = doc_seq_;
+        if (!edit.preset_id.empty())
+          record["preset_id"] = edit.preset_id;
+        if (edit.graph_position)
+          record["graph_position"] = edit.graph_position;
+        edit_feed_.push_back({std::move(record)});
+      }
+      if (!values.empty())
+        emit_params(values, reply["connection"].get<uint64_t>());
+    }
+    record_live_outcome(std::move(reply));
+    live_pending_.pop_front();
+  }
+}
+
+std::string Daemon::queue_live_document(const std::string& id, const nlohmann::json& doc, Session& session,
+                                       const graph::Document& document, nlohmann::json origin, bool from_patch,
+                                       std::optional<LiveSelection> selection, bool performance)
+{
+  const auto& live = doc["live"];
+  if (!doc.contains("if_load") || (!selection && (!doc.contains("if_seq") || !doc["if_seq"].is_number_unsigned())) ||
+      !live.is_object() || !live.contains("request") || !live["request"].is_number_unsigned() ||
+      live["request"] == 0 || !live.contains("permit") || !live["permit"].is_number_unsigned())
+    return error_response(id, "bad_request", "a live document needs a load, request, permit and an edit revision");
+  if (!selection && (document.name != current_name_ || (doc.contains("activate") && doc["activate"] != false)))
+    return error_response(id, "bad_request", "a live document edit cannot change the selected preset");
+  const auto history = live.find("history");
+  if (history != live.end())
+  {
+    if (session.peer != PeerKind::Local && !session.loopback)
+      return error_response(id, "forbidden", "history steps require a local control connection");
+    if (!config_.retain_edit_outcomes)
+      return error_response(id, "unavailable", "history steps require the retained edit feed");
+    if (selection || from_patch || performance || !history->is_object() || !history->contains("head") ||
+        !(*history)["head"].is_number_unsigned() ||
+        !history->contains("direction") || ((*history)["direction"] != "undo" && (*history)["direction"] != "redo") ||
+        !live.contains("deadline_ns"))
+      return error_response(id, "bad_request", "history needs a document, a history head, a direction and a deadline");
+    origin["history"] = {{"head", (*history)["head"]}, {"direction", (*history)["direction"]}};
+  }
+  if (live_document_ || !live_pending_.empty())
+    return error_response(id, "busy", "another live change is awaiting its outcome");
+  if (device_state() != DeviceState::Running)
+    return error_response(id, "unavailable", "the audio device is not running");
+
+  const auto permit_id = live["permit"].get<uint64_t>();
+  const auto permit = std::find_if(session.permits.begin(), session.permits.end(), [permit_id](const auto& entry) {
+    return entry.id == permit_id;
+  });
+  const auto graph = live_graph_revision_.load(std::memory_order_relaxed);
+  if (permit == session.permits.end() || permit->load != load_seq_ || (!selection && permit->graph_revision != graph) ||
+      std::chrono::steady_clock::now() >= permit->expires)
+    return error_response(id, "expired", "the live request's permit expired");
+  if (!selection && permit->document_seq != doc_seq_)
+    return error_response(id, "conflict", "the document edit's permit is from an earlier revision");
+  auto expires = permit->expires;
+  if (live.contains("deadline_ns"))
+  {
+    if (session.peer != PeerKind::Local && !session.loopback)
+      return error_response(id, "forbidden", "trigger deadlines require a local control connection");
+    if (!live["deadline_ns"].is_number_unsigned())
+      return error_response(id, "bad_request", "'deadline_ns' must be an unsigned monotonic timestamp");
+    const auto now = std::chrono::steady_clock::now();
+    const auto raw_now = monotonic_raw_ns();
+    const auto deadline = live["deadline_ns"].get<uint64_t>();
+    if (deadline <= raw_now)
+      return error_response(id, "expired", "the live trigger is too old");
+    const auto remaining = std::min(deadline - raw_now, uint64_t{1000000000});
+    expires = std::min(expires, now + std::chrono::nanoseconds(remaining));
+  }
+  const bool retain = config_.retain_edit_outcomes && !selection && !performance;
+  if (retain)
+  {
+    if (edit_feed_.size() + edit_feed_reserved_ >= edit_feed_capacity)
+      return error_response(id, "busy", "the applied edit feed is awaiting durable storage");
+    if (edit_preset_graph_revision_ != graph || edit_preset_id_.empty())
+      return error_response(id, "busy", "the current preset is awaiting its recovery binding");
+  }
+
+  auto job = std::make_unique<LiveDocument>();
+  job->base_seq = doc_seq_;
+  job->load = load_seq_;
+  job->graph_revision = graph;
+  job->content = active_document().content.load(std::memory_order_acquire);
+  job->expires = expires;
+  job->selection = std::move(selection);
+  const bool activating = job->selection.has_value();
+  const std::string path = activating ? job->selection->path : from_patch ? current_rig_ : "";
+  const bool from_file = activating && !path.empty();
+  if (from_file && job->selection->prefer_warm)
+  {
+    const int warm_doc = warm_entry_.present ? document_with_content(warm_entry_.generation) : -1;
+    if (warm_doc >= 0 && warm_entry_.rig == path &&
+        docs_[warm_doc].owner.load(std::memory_order_acquire) == DocOwner::Warm &&
+        graph::document_to_json(document) == graph::document_to_json(warm_entry_.document))
+      job->warm_target = warm_entry_.generation;
+    else if (!job->selection->fallback)
+      return error_response(id, "warm_not_ready", "the requested preset is not ready in the warm set");
+  }
+  const std::string source = from_file ? "file" : from_patch ? current_source_ : "applied";
+  const std::string base_dir = from_file ? std::filesystem::path(path).parent_path().string()
+                                      : from_patch ? current_base_dir_ : config_.rigs_root;
+  std::string error, code = "compile_failed";
+  if (!job->warm_target &&
+      !prepare_publish(document, path, source, base_dir, false, activating && job->selection->lite_first, false,
+                       job->prepared, error, &code, activating))
+    return error_response(id, code, error);
+  if (retain)
+  {
+    const auto before = graph::document_to_json(current_document_);
+    const auto after = graph::document_to_json(job->prepared.document);
+    job->retained_bytes = before.size() + after.size();
+    if (job->retained_bytes > edit_feed_document_budget)
+      return error_response(id, "too_large", "the document effect exceeds the retained edit byte limit");
+    if (job->retained_bytes + edit_feed_document_bytes_ > edit_feed_document_budget)
+      return error_response(id, "busy", "the applied edit feed is awaiting durable storage");
+    job->retained_effect = {{"before", nlohmann::json::parse(before)}, {"after", nlohmann::json::parse(after)}};
+    job->preset_id = edit_preset_id_;
+    job->graph_position = edit_preset_graph_position_;
+  }
+  if (std::chrono::steady_clock::now() >= job->expires)
+    return error_response(id, "expired", "the live request's permit expired");
+
+  if (!job->warm_target)
+  {
+    try
+    {
+      job->compiler = std::async(std::launch::async, [prepared = job->prepared, delay = config_.test_live_compile_ms,
+                                                   stop = job->cancel_compile.get_token()] {
+        if (delay)
+          std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        LiveDocumentCompile result;
+        result.plans.resize(prepared.count);
+        for (std::size_t i = 0; i < prepared.count; ++i)
+        {
+          if (stop.stop_requested())
+            break;
+          if (!prepared.changed[i])
+            continue;
+          const auto& chain = prepared.resolved.chains[i];
+          auto plan = compile_chain_slot(chain.graph, prepared.options, prepared.generation + 1,
+                                         chain.input_channel, chain.output_channel, false, result.error);
+          if (!plan)
+          {
+            result.error = "chain '" + chain.id + "': " + result.error;
+            break;
+          }
+          result.plans[i] = std::move(plan);
+        }
+        return result;
+      });
+    }
+    catch (const std::system_error&)
+    {
+      return error_response(id, "busy", "could not start the document compiler");
+    }
+  }
+
+  session.last_live_request = live["request"].get<uint64_t>();
+  if (!job->preset_id.empty())
+  {
+    ++edit_feed_reserved_;
+    edit_feed_document_bytes_ += job->retained_bytes;
+  }
+  origin["class"] = activating ? "selection" : performance ? "performance" : "edit";
+  job->origin = std::move(origin);
+  job->reply = {{"connection", session.id}, {"request", session.last_live_request}, {"status", "queued"},
+                {"load_id", load_id_}, {"class", job->origin["class"]},
+                {"operation", activating ? "selection" : job->origin.contains("history") ? "history" : "document"},
+                {"stage", "preparing"}};
+  if (activating)
+    job->reply["target"] = document.name;
+  live_document_ = std::move(job);
+  if (live_document_->warm_target)
+  {
+    live_document_->handed_off = true;
+    live_document_->reply["stage"] = "renderer";
+    const auto request = switch_request_seq_.load(std::memory_order_relaxed) + 1;
+    switch_request_content_.store(live_document_->warm_target, std::memory_order_relaxed);
+    live_warm_selection_.store(live_document_.get(), std::memory_order_relaxed);
+    switch_request_seq_.store(request, std::memory_order_release);
+  }
+  return ok_response(id, live_document_->reply);
+}
+
+void Daemon::service_live_document()
+{
+  if (!live_document_)
+    return;
+  auto& job = *live_document_;
+  const bool worker_done = !job.compiler.valid() ||
+    job.compiler.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  if (job.finished)
+  {
+    if (worker_done)
+      live_document_.reset();
+    return;
+  }
+
+  auto finish = [&](const char* status, const std::string& reason = {}) {
+    job.cancel_compile.request_stop();
+    if (!job.preset_id.empty())
+    {
+      --edit_feed_reserved_;
+      edit_feed_document_bytes_ -= job.retained_bytes;
+      job.retained_effect = nullptr;
+    }
+    job.reply["status"] = status;
+    job.reply.erase("stage");
+    if (!reason.empty())
+      job.reply["message"] = reason;
+    record_live_outcome(std::move(job.reply));
+    if (worker_done)
+      live_document_.reset();
+    else
+      job.finished = true;
+  };
+
+  if (job.handed_off)
+  {
+    const auto result = job.result.load(std::memory_order_acquire);
+    if (result == LiveResult::Pending)
+    {
+      if (!job.warm_target && std::chrono::steady_clock::now() >= job.expires)
+      {
+        auto* expected = &job;
+        if (live_document_handoff_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel))
+          finish("expired");
+      }
+      return;
+    }
+    job.reply["block"] = job.block;
+    if (job.warm_target)
+    {
+      if (result == LiveResult::Applied)
+      {
+        if (!sync_warm_switch())
+        {
+          finish("outcome_unknown", "the renderer's selected warm content could not be reconciled");
+          return;
+        }
+        ++live_document_revision_;
+        note_replaced("switch", {}, job.origin, 0);
+        job.reply["seq"] = doc_seq_;
+        job.reply["generation"] = active_document().content.load(std::memory_order_acquire);
+        job.reply["load_id"] = load_id_;
+        job.reply["switched"] = "warm";
+        job.reply["lite_first"] = false;
+      }
+      finish(live_result_name(result));
+      return;
+    }
+    if (result == LiveResult::Applied)
+    {
+      const std::string before = document_identity();
+      auto& prepared = job.prepared;
+      published_slots_.resize(prepared.count);
+      last_transitions_.clear();
+      for (const auto& command : job.publication)
+      {
+        published_slots_[command.chain] = job.plans[command.chain].release();
+        ChainTransition transition;
+        transition.chain = prepared.document.chains[command.chain].id;
+        transition.kind = "crossfade";
+        last_transitions_.push_back(std::move(transition));
+      }
+      if (!job.publication.empty())
+        generation_ = prepared.generation + 1;
+      current_document_ = std::move(prepared.document);
+      current_resolved_ = std::move(prepared.resolved);
+      current_rig_ = std::move(prepared.path);
+      current_source_ = std::move(prepared.source);
+      current_name_ = std::move(prepared.name);
+      current_base_dir_ = std::move(prepared.base_dir);
+      cost_ = std::move(prepared.cost);
+      missing_assets_ = std::move(prepared.missing);
+      last_publish_at_ = std::chrono::steady_clock::now();
+      last_published_ = &current_document_;
+      ++live_document_revision_;
+      uint64_t position = 0;
+      if (!job.preset_id.empty() && (job.origin.contains("history") || before != document_identity()))
+      {
+        position = ++edit_feed_cursor_;
+        nlohmann::json record{{"position", position}, {"load_id", load_id_}, {"graph_revision", job.graph_revision},
+                              {"rig", current_name_}, {"request", job.reply["request"]},
+                              {"connection", job.reply["connection"]}, {"block", job.block}, {"class", "edit"},
+                              {"seq", doc_seq_ + 1}, {"preset_id", job.preset_id}, {"origin", job.origin},
+                              {"document_edit", std::move(job.retained_effect)}};
+        if (job.graph_position)
+          record["graph_position"] = job.graph_position;
+        edit_feed_.push_back({std::move(record), job.retained_bytes});
+        job.retained_bytes = 0;
+        job.reply["edit_position"] = position;
+      }
+      note_replaced(job.selection ? "switch" : "apply", before, job.origin, 0, job.selection.has_value(), position);
+      if (position)
+      {
+        edit_preset_graph_revision_ = live_graph_revision_.load(std::memory_order_relaxed);
+        edit_preset_graph_position_ = position;
+      }
+      job.reply["seq"] = doc_seq_;
+      job.reply["generation"] = generation_;
+      if (job.selection)
+      {
+        const auto scope = job.selection->recall.is_object()
+          ? job.selection->recall.value("working_scope", std::string()) : std::string{};
+        if (!scope.empty())
+        {
+          edit_preset_id_ = scope;
+          edit_preset_graph_revision_ = live_graph_revision_.load(std::memory_order_relaxed);
+          edit_preset_graph_position_ = 0;
+        }
+        job.reply["load_id"] = load_id_;
+        job.reply["switched"] = "cold";
+        job.reply["lite_first"] = prepared.lite_first && cost_.trimmed;
+        if (prepared.lite_first && !cost_.trimmed)
+          cost_.lite_first = false;
+        else if (prepared.lite_first)
+          start_selection_promotion();
+      }
+    }
+    finish(live_result_name(result));
+    return;
+  }
+
+  if (load_seq_ != job.load)
+    finish("stale_load");
+  else if (job.claim.load(std::memory_order_relaxed) == LiveClaim::Superseded)
+    finish("superseded");
+  else if (!job.selection &&
+           (doc_seq_ != job.base_seq || live_graph_revision_.load(std::memory_order_relaxed) != job.graph_revision))
+    finish("superseded");
+  else if (active_document().content.load(std::memory_order_acquire) != job.content)
+    finish("superseded");
+  else if (std::chrono::steady_clock::now() >= job.expires)
+    finish("expired");
+  else if (worker_done && live_pending_.empty() && commands_.empty() &&
+           commands_applied_.load(std::memory_order_acquire) == commands_.produced() &&
+           switch_request_seq_.load(std::memory_order_acquire) == switch_done_seq_.load(std::memory_order_acquire))
+  {
+    LiveDocumentCompile compiled;
+    try
+    {
+      compiled = job.compiler.get();
+    }
+    catch (const std::exception& error)
+    {
+      finish("compile_failed", error.what());
+      return;
+    }
+    if (!compiled.error.empty())
+    {
+      finish("compile_failed", compiled.error);
+      return;
+    }
+    PreparedPublish refreshed;
+    std::string error, code = "compile_failed";
+    const auto& prepared = job.prepared;
+    if (job.selection)
+    {
+      graph::Document updated;
+      if (!prepared.path.empty() &&
+          (!graph::load_document_json(prepared.path, updated, error) ||
+           graph::document_to_json(updated) != graph::document_to_json(prepared.document)))
+      {
+        finish("superseded", "the preset changed during preparation");
+        return;
+      }
+      if (job.selection->recall.is_object() && !recall_covers_edits(prepared.document, job.selection->recall))
+      {
+        finish("edit_recovery_pending", "the preset is catching up with applied edits");
+        return;
+      }
+    }
+    if (!prepare_publish(prepared.document, prepared.path, prepared.source, prepared.base_dir,
+                         false, prepared.lite_first, false, refreshed, error, &code, job.selection.has_value()) ||
+        refreshed.stamp != prepared.stamp)
+    {
+      finish("superseded", "the compilation inputs changed during preparation");
+      return;
+    }
+    if (device_state() != DeviceState::Running || std::chrono::steady_clock::now() >= job.expires)
+    {
+      finish(device_state() == DeviceState::Running ? "expired" : "target_unavailable");
+      return;
+    }
+    job.plans = std::move(compiled.plans);
+    for (std::size_t i = 0; i < job.plans.size(); ++i)
+    {
+      if (!job.plans[i])
+        continue;
+      PlanCommand command;
+      command.kind = PlanCommand::Kind::PublishPlan;
+      command.slot = job.plans[i].get();
+      command.chain = static_cast<uint32_t>(i);
+      command.chain_count = static_cast<uint32_t>(prepared.count);
+      job.publication.push_back(command);
+    }
+    job.handed_off = true;
+    job.reply["stage"] = "renderer";
+    live_document_handoff_.store(&job, std::memory_order_release);
+  }
+}
+
+Daemon::LiveResult Daemon::adopt_live_document(DocRuntime& doc, LiveDocument& edit,
+                                             std::chrono::steady_clock::time_point block_start,
+                                             const BackendInfo& info)
+{
+  if (edit.load != live_load_.load(std::memory_order_acquire))
+    return LiveResult::StaleLoad;
+  if (edit.claim.load(std::memory_order_relaxed) == LiveClaim::Superseded)
+    return LiveResult::Superseded;
+  if ((!edit.selection && edit.graph_revision != live_graph_revision_.load(std::memory_order_acquire)) ||
+      edit.content != doc.content.load(std::memory_order_relaxed) ||
+      doc.transition_active.load(std::memory_order_relaxed))
+    return LiveResult::TargetUnavailable;
+
+  // Budget the output queue and the stagger before the last changed chain can start its fade.
+  const uint64_t period = info.period_size;
+  const uint64_t per_fade = (static_cast<uint64_t>(edit.prepared.fade_frames) + period - 1) / period + 1;
+  const uint64_t preceding = edit.publication.empty() ? 0 : edit.publication.size() - 1;
+  const uint64_t frames = info.buffer_size + period + per_fade * period * preceding;
+  const auto budget = std::chrono::nanoseconds((frames * 1000000000 + info.sample_rate - 1) / info.sample_rate);
+  if (std::max(block_start, std::chrono::steady_clock::now()) + budget >= edit.expires)
+    return LiveResult::Expired;
+
+  LiveClaim expected = LiveClaim::Pending;
+  if (!edit.claim.compare_exchange_strong(expected, LiveClaim::Applying, std::memory_order_relaxed))
+    return LiveResult::Superseded;
+  drain_commands(doc, std::span<const PlanCommand>(edit.publication));
+  if (edit.selection)
+    live_load_.store(edit.load + 1, std::memory_order_release);
+  return LiveResult::Applied;
+}
+
+void Daemon::start_selection_promotion()
+{
+  // Capture input for the newly adopted preset while the Full compiles. An expired selection
+  // never arms replay or starts a promotion.
+  const auto plan = catch_up_plan_for(current_document_, current_base_dir_);
+  catch_up_report_ = CatchUpReport{};
+  catch_up_report_.state = plan.state;
+  catch_up_report_.detail = plan.detail;
+  catch_up_report_.frames = plan.window_frames;
+  const bool armed = plan.replayable && arm_catch_up(plan, static_cast<unsigned>(current_document_.chains.size()));
+  std::string error, code = "compile_failed";
+  if (start_async_full(current_document_, current_rig_, current_source_, current_base_dir_, false,
+                       armed ? plan : CatchUpPlan{}, error, &code))
+  {
+    catch_up_report_.full = "compiling";
+    catch_up_report_.replay = armed ? "running" : "none";
+    return;
+  }
+  if (armed)
+    disarm_catch_up();
+  catch_up_report_.full = "refused";
+  catch_up_report_.detail = error;
+  catch_up_report_.replay = "none";
+}
+
+void Daemon::drain_live_document(DocRuntime& doc, std::chrono::steady_clock::time_point block_start,
+                                 const BackendInfo& info)
+{
+  if (!live_document_handoff_.load(std::memory_order_relaxed))
+    return;
+  auto* edit = live_document_handoff_.exchange(nullptr, std::memory_order_acq_rel);
+  if (!edit)
+    return;
+  const auto result = adopt_live_document(doc, *edit, block_start, info);
+  edit->block = blocks_.load(std::memory_order_relaxed) + 1;
+  edit->result.store(result, std::memory_order_release);
 }
 
 void Daemon::note_assets(const nlohmann::json& origin, uint64_t origin_id)
@@ -1549,6 +2975,10 @@ void Daemon::note_assets(const nlohmann::json& origin, uint64_t origin_id)
 
 void Daemon::close_connection(std::size_t index)
 {
+  if (bypass_hold_connection_ != 0 && bypass_hold_connection_ == clients_[index].session.id)
+    release_output_hold();
+  if (effect_hold_owner_ != 0 && effect_hold_owner_ == clients_[index].session.id)
+    effect_hold_cancelled_.store(effect_hold_serial_, std::memory_order_release);
   ::close(clients_[index].fd);
   clients_.erase(clients_.begin() + static_cast<std::ptrdiff_t>(index));
 }
@@ -1705,23 +3135,6 @@ bool Daemon::read_connection(Connection& connection)
   return peer_is_framed(connection.session.peer) ? read_framed(connection) : read_datagrams(connection);
 }
 
-bool Daemon::push_slot(uint32_t chain, uint32_t chain_count, PlanSlot* slot)
-{
-  PlanCommand command;
-  command.kind = PlanCommand::Kind::PublishPlan;
-  command.slot = slot;
-  command.chain = chain;
-  command.chain_count = chain_count;
-  if (commands_.push(command))
-    return true;
-  // A full command ring means the render thread is not draining, which is an engine bug rather than
-  // a load condition. Free the plan here rather than leaking it.
-  delete slot;
-  if (config_.verbose)
-    std::fprintf(stderr, "[namchaind] publication ring is full; plan dropped\n");
-  return false;
-}
-
 int Daemon::find_chain(const std::string& chain_id) const
 {
   for (std::size_t i = 0; i < current_document_.chains.size(); ++i)
@@ -1820,11 +3233,13 @@ bool Daemon::publish_param(const std::string& chain_id, const std::string& node,
 }
 
 bool Daemon::load_rig(const std::string& rig_path, std::string& error, std::string* error_code,
-                      bool admit_over_budget, bool lite_first, nlohmann::json* steps)
+                      bool admit_over_budget, bool lite_first, nlohmann::json* steps,
+                      const graph::Document* checked_document)
 {
-  graph::Document document;
-  if (!graph::load_document_json(rig_path, document, error))
+  graph::Document from_disk;
+  if (!checked_document && !graph::load_document_json(rig_path, from_disk, error))
     return false;
+  const auto& document = checked_document ? *checked_document : from_disk;
   const std::string base_dir = std::filesystem::path(rig_path).parent_path().string();
   if (!lite_first)
     return publish_document(document, rig_path, "file", base_dir, error, error_code, admit_over_budget);
@@ -2117,6 +3532,7 @@ bool Daemon::start_async_full(const graph::Document& document, const std::string
     async_full_.admit_over_budget = admit_over_budget;
     async_full_.catch_up = catch_up;
     async_full_.stamp = prepared.stamp;
+    async_full_.live_document_revision = live_document_revision_;
     async_full_.options = prepared.options;
     // `publish_document` builds its plans for `prepared.generation + 1`; the compile has to agree
     // with it, or the install would publish plans that claim to be the generation already playing.
@@ -2143,6 +3559,9 @@ bool Daemon::start_async_full(const graph::Document& document, const std::string
 
 void Daemon::service_async_full()
 {
+  // The candidate may predate an admitted edit. Wait for the outcome before comparing revisions.
+  if (!live_pending_.empty() || (live_document_ && live_document_->handed_off))
+    return;
   AsyncFull* full = nullptr;
   {
     std::lock_guard<std::mutex> lock(catch_up_mutex_);
@@ -2190,7 +3609,7 @@ void Daemon::service_async_full()
     disarm_catch_up();
     return;
   }
-  if (prepared.unchanged)
+  if (prepared.unchanged && full->live_document_revision == live_document_revision_)
   {
     // An ordinary publish of this rig compiles the document that is already playing: the Full *is* the
     // Lite, so there is nothing to catch up and nothing to crossfade. The Lite that is left is not a
@@ -2216,7 +3635,7 @@ void Daemon::service_async_full()
   // publish is the one the client asked for last** -- so the Full is dropped rather than installed
   // over it. Publishing it anyway would undo somebody's newer rig, which is the one outcome a
   // background publish must never have. The Lite stands, and `catch_up.full` says `superseded`.
-  if (prepared.stamp != full->stamp)
+  if (prepared.stamp != full->stamp || full->live_document_revision != live_document_revision_)
   {
     {
       std::lock_guard<std::mutex> lock(catch_up_mutex_);
@@ -2983,7 +4402,8 @@ std::string Daemon::publish_stamp(const PreparedPublish& prepared)
 
 bool Daemon::prepare_publish(const graph::Document& document, const std::string& path, const std::string& source,
                              const std::string& base_dir, bool admit_over_budget, bool lite_first, bool catching_up,
-                             PreparedPublish& prepared, std::string& error, std::string* error_code)
+                             PreparedPublish& prepared, std::string& error, std::string* error_code,
+                             bool fresh_activation)
 {
   const graph::Validation validation = graph::validate(document);
   if (!validation.ok)
@@ -3080,7 +4500,7 @@ bool Daemon::prepare_publish(const graph::Document& document, const std::string&
   // gone from it) reads the same but compiles to something else.
   std::vector<bool> changed(document.chains.size(), true);
   std::size_t changed_count = document.chains.size();
-  if (resolved.chains.size() == current_resolved_.chains.size())
+  if (!fresh_activation && resolved.chains.size() == current_resolved_.chains.size())
   {
     changed_count = 0;
     for (std::size_t i = 0; i < resolved.chains.size(); ++i)
@@ -3148,6 +4568,13 @@ bool Daemon::publish_document(const graph::Document& document, const std::string
                               bool admit_over_budget, bool lite_first, const CatchUpPlan* catch_up,
                               PrebuiltPlans* prebuilt)
 {
+  if (live_document_ && live_document_->handed_off)
+  {
+    error = "a live document is awaiting its renderer outcome";
+    if (error_code)
+      *error_code = "busy";
+    return false;
+  }
   // A catch-up publish is the Full of a `lite_first` request: its plans are replayed into before they
   // are heard (P8), which is only possible if they are the plan's own state to begin with.
   const bool catching_up = catch_up != nullptr && catch_up->replayable;
@@ -3390,16 +4817,10 @@ bool Daemon::publish_document(const graph::Document& document, const std::string
     transitions.push_back(std::move(record));
   }
 
-  // Room for every chain's command before any of them is pushed: a document publish is all-or-nothing,
-  // and half a document installed is the one outcome worse than a rejected one.
-  if (commands_.size() + plans_built + ramp_commands.size() > commands_.capacity())
-  {
-    error = "the command ring is full; the render thread is not consuming plans";
-    return false;
-  }
-
-  // Every plan exists, is prewarmed and is bound before any of them becomes visible. The pushes cannot
-  // fail: the room for all of them was checked above and this thread is the only producer.
+  // Publish all chain plans and their ramps with one ring head update. The renderer can stagger
+  // transitions for headroom once it has the complete publication.
+  std::vector<PlanCommand> publication;
+  publication.reserve(plans_built + ramp_commands.size());
   std::vector<PlanSlot*> raw;
   raw.reserve(count);
   for (std::size_t i = 0; i < count; ++i)
@@ -3410,17 +4831,24 @@ bool Daemon::publish_document(const graph::Document& document, const std::string
       raw.push_back(changed[i] ? finals[i] : published_slots_[i]);
       continue;
     }
-    if (!push_slot(static_cast<uint32_t>(i), static_cast<uint32_t>(count), built[i].release()))
-    {
-      error = "the publication ring is full; the render thread is not consuming plans";
-      return false;
-    }
+    PlanCommand command;
+    command.kind = PlanCommand::Kind::PublishPlan;
+    command.slot = built[i].get();
+    command.chain = static_cast<uint32_t>(i);
+    command.chain_count = static_cast<uint32_t>(count);
+    publication.push_back(command);
     raw.push_back(finals[i]);
   }
   // The ramps go after the plans, so one resolved against a local transition's final plan finds that
   // plan already taken up (or queued) when the render thread reaches it.
-  for (const PlanCommand& command : ramp_commands)
-    commands_.push(command);
+  publication.insert(publication.end(), ramp_commands.begin(), ramp_commands.end());
+  if (!commands_.push_batch(publication))
+  {
+    error = "the command ring is full; the render thread is not consuming plans";
+    return false;
+  }
+  for (auto& slot : built)
+    slot.release();
 
   // Only now does anything about the running engine change. A failed compile, a chain whose channels
   // are not available, or a full ring leaves the previous document, plans and generation as they were.
@@ -3752,7 +5180,8 @@ bool Daemon::cool_warm(const std::string& rig, std::string& error, std::string* 
 }
 
 bool Daemon::switch_to(const std::string& path, bool fallback, std::string& error, std::string* error_code,
-                       nlohmann::json& body, bool lite_first, nlohmann::json* steps)
+                       nlohmann::json& body, bool lite_first, nlohmann::json* steps,
+                       const graph::Document* checked_document)
 {
   if (!warm_enabled())
   {
@@ -3764,7 +5193,9 @@ bool Daemon::switch_to(const std::string& path, bool fallback, std::string& erro
 
   const int warm_doc = warm_entry_.present ? document_with_content(warm_entry_.generation) : -1;
   const bool is_warm = warm_entry_.present && warm_entry_.rig == path && warm_doc >= 0 &&
-                       docs_[warm_doc].owner.load(std::memory_order_acquire) == DocOwner::Warm;
+                       docs_[warm_doc].owner.load(std::memory_order_acquire) == DocOwner::Warm &&
+                       (!checked_document || graph::document_to_json(*checked_document) ==
+                                               graph::document_to_json(warm_entry_.document));
 
   if (is_warm)
   {
@@ -3807,7 +5238,7 @@ bool Daemon::switch_to(const std::string& path, bool fallback, std::string& erro
         return false;
       }
       std::string code = "compile_failed";
-      if (!load_rig(path, error, &code, /*admit_over_budget=*/false, lite_first, steps))
+      if (!load_rig(path, error, &code, /*admit_over_budget=*/false, lite_first, steps, checked_document))
       {
         if (error_code != nullptr)
           *error_code = code;
@@ -3845,7 +5276,7 @@ bool Daemon::switch_to(const std::string& path, bool fallback, std::string& erro
   // fast; it is not what makes it possible. `lite_first` is the press that would rather hear the rig
   // than wait for it (P8): the Lite plays while the Full is compiled behind it.
   std::string code = "compile_failed";
-  if (!load_rig(path, error, &code, /*admit_over_budget=*/false, lite_first, steps))
+  if (!load_rig(path, error, &code, /*admit_over_budget=*/false, lite_first, steps, checked_document))
   {
     if (error_code != nullptr)
       *error_code = code;
@@ -3902,6 +5333,11 @@ bool warm_pressure(const uint64_t* before, const uint64_t* now)
 
 void Daemon::check_warm_pressure()
 {
+  // While the renderer owns a timed handover, preserve the control-side entry it will report.
+  // Pressure checks resume as soon as the selection has a terminal result.
+  if (live_document_ && live_document_->warm_target)
+    return;
+
   // A publish's own cost is not the warm set's fault (T11, 2026-10-09): compiling a heavy rig, paging
   // it in and fading to it puts a spike through the render tail, and judging the warm set on that
   // window cooled a warm document that had nothing to do with it -- which is why T11's hour ran with
@@ -3966,6 +5402,7 @@ bool Daemon::sync_warm_switch()
   // A warm switch changes which document is audible without a publish, so everything that describes
   // "the running document" moves with it: the rig, its document, its plans, its cost. The two
   // compiled contents swap -- nothing is recompiled and nothing is freed.
+  publish_live_outcomes();
   std::swap(current_document_, warm_entry_.document);
   std::swap(current_resolved_, warm_entry_.resolved);
   std::swap(published_slots_, warm_entry_.slots);
@@ -4110,6 +5547,45 @@ bool Daemon::start(std::string& error)
     error = "the daemon is already started";
     return false;
   }
+  std::random_device random;
+  engine_run_id_ = std::to_string(random());
+  for (int i = 0; i < 3; ++i)
+    engine_run_id_ += "-" + std::to_string(random());
+  load_seq_ = 0;
+  load_id_ = engine_run_id_ + ":0";
+  live_load_.store(0, std::memory_order_release);
+  live_graph_revision_.store(0, std::memory_order_release);
+  live_cursor_ = live_authority_ = visible_authority_ = live_document_revision_ = live_ticket_ = 0;
+  edit_feed_ack_ = edit_feed_cursor_ = edit_feed_reserved_ = 0;
+  timed_switch_adopted_seq_.store(0, std::memory_order_relaxed);
+  edit_feed_document_bytes_ = 0;
+  live_dispatches_ = 0;
+  edit_preset_id_.clear();
+  edit_preset_graph_revision_ = 0;
+  edit_preset_graph_position_ = 0;
+  BypassCommand abandoned{};
+  while (bypass_commands_.pop(abandoned)) {}
+  bypass_revision_ = 0;
+  bypass_requested_ = false;
+  bypass_hold_connection_ = 0;
+  bypass_hold_token_.clear();
+  bypass_latched_ = bypass_held_ = false;
+  bypass_on_ = false;
+  bypass_rendered_.store(0, std::memory_order_release);
+  mute_.store(false, std::memory_order_relaxed);
+  mute_revision_ = 0;
+  master_mute_revision_ = 0;
+  tuner_revision_ = 0;
+  tuner_flags_.store(2, std::memory_order_relaxed);
+  output_change_handoff_.store(nullptr, std::memory_order_relaxed);
+  pending_output_change_.reset();
+  EffectHoldCommand obsolete_hold{};
+  while (effect_holds_.pop(obsolete_hold)) {}
+  effect_hold_serial_ = effect_hold_owner_ = 0;
+  effect_hold_cancelled_.store(0, std::memory_order_relaxed);
+  effect_hold_result_.store(0, std::memory_order_relaxed);
+  rendered_effect_hold_ = {};
+  effect_render_load_ = 0;
   if (config_.sample_rate == 0 || config_.period_size == 0 || config_.periods == 0)
   {
     error = "sample_rate, period_size and periods must all be non-zero";
@@ -4348,6 +5824,24 @@ void Daemon::stop()
   while (commands_.pop(command))
     if (command.kind == PlanCommand::Kind::PublishPlan)
       delete command.slot;
+  LiveEdit* live = nullptr;
+  while (live_commands_.pop(live))
+  {
+  }
+  live_pending_.clear();
+  live_document_handoff_.store(nullptr, std::memory_order_relaxed);
+  live_warm_selection_.store(nullptr, std::memory_order_relaxed);
+  if (live_document_)
+  {
+    live_document_->cancel_compile.request_stop();
+    if (live_document_->result.load(std::memory_order_acquire) == LiveResult::Applied)
+      for (auto& slot : live_document_->plans)
+        slot.release();
+  }
+  live_document_.reset();
+  live_results_.clear();
+  edit_feed_.clear();
+  live_controls_.clear();
 
   // Content that was compiled for the warm thread and never landed is still in its mailbox. Free it
   // here: the thread has been joined, so nothing else can.
@@ -4483,6 +5977,11 @@ bool Daemon::open_device(std::string& error)
   device_finished_ = false;
   capture_buffer_.assign(static_cast<std::size_t>(config_.period_size) * info.capture_bytes_per_frame, 0);
   playback_buffer_.assign(static_cast<std::size_t>(config_.period_size) * info.playback_bytes_per_frame, 0);
+  if (config_.require_guarded_rig_writes)
+  {
+    tuner_input_.configure(info.sample_rate);
+    tuner_buffer_.assign(info.period_size, 0.0f);
+  }
   bus_.assign(static_cast<std::size_t>(config_.period_size) * info.playback_channels, 0.0f);
   switch_outgoing_bus_.assign(static_cast<std::size_t>(config_.period_size) * info.playback_channels, 0.0f);
   constexpr std::size_t kMaxTapNodes = 32;
@@ -5174,11 +6673,20 @@ void Daemon::update_aggregate_state(DocRuntime& doc)
   doc.adopted_generation.store(doc.rendered_generation);
 }
 
-void Daemon::drain_commands(DocRuntime& doc)
+void Daemon::drain_commands(DocRuntime& doc, std::optional<std::span<const PlanCommand>> publication)
 {
   bool published = false;
   PlanCommand command;
-  while (commands_.pop(command))
+  const auto pop = [&] {
+    if (!publication)
+      return commands_.pop(command);
+    if (publication->empty())
+      return false;
+    command = publication->front();
+    *publication = publication->subspan(1);
+    return true;
+  };
+  while (pop())
   {
     if (command.kind == PlanCommand::Kind::SetParam || command.kind == PlanCommand::Kind::SetBypass)
     {
@@ -5315,6 +6823,7 @@ void Daemon::drain_commands(DocRuntime& doc)
       drop_chain(doc, i);
   }
   update_aggregate_state(doc);
+  commands_applied_.store(commands_.consumed(), std::memory_order_release);
 }
 
 void Daemon::render_loop()
@@ -5444,6 +6953,7 @@ void Daemon::render_loop()
     period_fade_alpha_start_ = 0.0f;
     period_fade_alpha_end_ = 0.0f;
     tap_sink_.reset();
+    const std::size_t width = info.bytes_per_sample;
 
     {
       // The render path proper: everything here was bound before publication, so it must not touch
@@ -5461,7 +6971,6 @@ void Daemon::render_loop()
       //     block is crossfaded this block.
       advance_catch_up(active, static_cast<int>(info.period_size));
 
-      const std::size_t width = info.bytes_per_sample;
       const int frames = static_cast<int>(info.period_size);
       std::fill(bus_.begin(), bus_.end(), 0.0f);
       input_sequence_.store(blocks_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -5471,7 +6980,12 @@ void Daemon::render_loop()
       // 0. A switch that is waiting for the warm thread to let go of the incoming document, or for
       //    its own fade, advances here -- before the plans run, so a document taken over this block
       //    is rendered this block rather than the next one.
-      switch_begin();
+      switch_begin(block_start, info);
+
+      auto& selected = docs_[active_doc_.load(std::memory_order_relaxed)];
+      drain_live_edits(selected, block_start, info);
+      drain_live_document(selected, block_start, info);
+      advance_effect_hold(active_document(), info);
 
       // 0b. The warm thread's input: one decoded copy of the capture, into a free block of the pool.
       //     Nothing is decoded when nothing is warm, which is what keeps the cost of the feature at
@@ -5524,6 +7038,14 @@ void Daemon::render_loop()
       if (recording_now)
         period_t_render_start_ns_ = monotonic_raw_ns();
       render_pool_.run(this, &Daemon::run_chains_entry, frames);
+      adopt_live_output(active_document(), info);
+      if (tuner_flags_.load(std::memory_order_relaxed) & 1)
+      {
+        for (unsigned i = 0; i < info.period_size; ++i)
+          tuner_buffer_[i] = pcm_decode(capture_buffer_.data() + static_cast<std::size_t>(i) *
+                                       info.capture_bytes_per_frame, info.format);
+        tuner_input_.process(tuner_buffer_.data(), frames);
+      }
 
       // 3. Everything that must keep one owner, in the order it has always run: the crossfade mixes,
       //    the transition bookkeeping and the output bus -- now per document, because a warm document
@@ -5562,9 +7084,39 @@ void Daemon::render_loop()
       //     window covers. Nothing else reads the ring, and the replay's own block alignment is
       //     unaffected -- the sequence recorded is the block's either way.
       write_input_history();
+    }
 
-      // Global mute, after every chain has run, for the same reason a per-chain mute is a skip.
-      if (mute_.load())
+    // Read the route deadline clock after graph work so an overrun cannot make old intent timely.
+    const uint64_t bypass_block_ns = bypass_commands_.empty() ? 0 : monotonic_raw_ns();
+    {
+      RtScope scope;
+      // Apply the latest eligible route at the device bus, outside all documents and warm sets.
+      const bool previously_dry = bypass_on_;
+      BypassCommand bypass{};
+      const uint64_t last_route = bypass_rendered_.load(std::memory_order_relaxed);
+      uint64_t completed_route = last_route & ~uint64_t{4};
+      for (std::size_t remaining = bypass_commands_.capacity();
+           bypass_block_ns != 0 && remaining && bypass_commands_.pop(bypass);
+           --remaining)
+      {
+        // Allow a render period and one complete device output buffer before the new frames play.
+        const uint64_t output_frames = uint64_t{info.buffer_size} + info.period_size;
+        const uint64_t output_ns =
+          (output_frames * 1000000000 + info.sample_rate - 1) / info.sample_rate;
+        const bool expired = bypass.kind != BypassCommand::Kind::Release &&
+                             bypass_block_ns + output_ns >= bypass.expires_ns;
+        if (bypass.kind == BypassCommand::Kind::Release)
+          bypass_held_ = false;
+        else if (!expired && bypass.kind == BypassCommand::Kind::Hold)
+          bypass_held_ = true;
+        else if (!expired)
+          bypass_latched_ = bypass.on;
+        bypass_on_ = bypass_latched_ || bypass_held_;
+        completed_route = (bypass.revision << 5) | (bypass_held_ ? 16u : 0u) | (bypass_latched_ ? 8u : 0u) |
+                          (expired ? 2u : 0u) | (bypass_on_ ? 1u : 0u);
+      }
+      const bool muted = mute_.load() || (tuner_flags_.load(std::memory_order_relaxed) & 3) == 3;
+      if (muted)
         std::fill(bus_.begin(), bus_.end(), 0.0f);
 
       // One encode for the whole bus: two chains writing one channel are summed, and pcm_encode
@@ -5572,9 +7124,18 @@ void Daemon::render_loop()
       std::fill(playback_buffer_.begin(), playback_buffer_.end(), 0);
       for (unsigned i = 0; i < info.period_size; ++i)
       {
+        const float dry_mix = previously_dry == bypass_on_ ? (bypass_on_ ? 1.0f : 0.0f)
+          : (bypass_on_ ? static_cast<float>(i + 1) : static_cast<float>(info.period_size - i - 1)) /
+            static_cast<float>(info.period_size);
+        const float dry = !muted && dry_mix > 0.0f
+          ? pcm_decode(capture_buffer_.data() + static_cast<std::size_t>(i) * info.capture_channels * width,
+                       info.format)
+          : 0.0f;
         for (unsigned c = 0; c < info.playback_channels; ++c)
         {
-          const float sample = bus_[static_cast<std::size_t>(c) * info.period_size + i];
+          const float wet = bus_[static_cast<std::size_t>(c) * info.period_size + i];
+          const float sample = dry_mix == 0.0f || muted ? wet
+            : dry_mix == 1.0f ? dry : wet * (1.0f - dry_mix) + dry * dry_mix;
           if (levels_enabled_ && c < output_levels_.size() && (!levels_first_frame_ || i == 0))
             output_levels_[c].accumulate(sample);
           pcm_encode(playback_buffer_.data() +
@@ -5582,6 +7143,10 @@ void Daemon::render_loop()
                      info.format, sample);
         }
       }
+      if (muted)
+        completed_route |= 4u;
+      if (completed_route != last_route)
+        bypass_rendered_.store(completed_route, std::memory_order_release);
     }
 
     // Outside the RT scope: the guard's counters are read for a report, not needed to render a block,
@@ -5731,8 +7296,10 @@ void Daemon::run_document_chains(DocRuntime& doc, unsigned participant, unsigned
     }
     else
     {
+      const uint32_t held = rendered_effect_hold_.serial != 0 && rendered_effect_hold_.slot == chain.current
+                              ? rendered_effect_hold_.node : UINT32_MAX;
       chain.current->plan->execute(chain.in.data(), chain.out.data(), frames,
-                                   collect_taps ? &tap_sink_ : nullptr);
+                                   collect_taps ? &tap_sink_ : nullptr, held, effect_render_load_);
     }
   }
 }
@@ -5866,16 +7433,55 @@ void Daemon::publish_warm_input() noexcept
   wake_warm_thread();
 }
 
-void Daemon::switch_begin() noexcept
+void Daemon::switch_begin(std::chrono::steady_clock::time_point block_start, const BackendInfo& info) noexcept
 {
   const int audible = active_doc_.load(std::memory_order_relaxed);
+  const auto request = switch_request_seq_.load(std::memory_order_acquire);
+  auto* live = live_warm_selection_.load(std::memory_order_relaxed);
+  const auto finish_live = [&](LiveResult outcome) {
+    if (!live)
+      return;
+    live_warm_selection_.store(nullptr, std::memory_order_relaxed);
+    live->block = blocks_.load(std::memory_order_relaxed) + 1;
+    live->result.store(outcome, std::memory_order_release);
+  };
+  const auto withdraw = [&](LiveResult outcome) {
+    if (switch_outgoing_ >= 0)
+      docs_[switch_outgoing_].publish_wanted.store(false, std::memory_order_release);
+    take_request_.store(-1, std::memory_order_release);
+    wake_warm_thread();
+    switches_withdrawn_.fetch_add(1, std::memory_order_relaxed);
+    switch_phase_ = SwitchPhase::Idle;
+    switch_incoming_ = switch_outgoing_ = -1;
+    switch_last_doc_.store(-1, std::memory_order_relaxed);
+    switch_request_content_.store(0, std::memory_order_relaxed);
+    switch_done_seq_.store(request, std::memory_order_release);
+    finish_live(outcome);
+  };
+  const auto eligibility = [&] {
+    if (!live)
+      return LiveResult::Pending;
+    if (live->load != live_load_.load(std::memory_order_acquire))
+      return LiveResult::StaleLoad;
+    if (live->claim.load(std::memory_order_relaxed) == LiveClaim::Superseded)
+      return LiveResult::Superseded;
+    const uint64_t frames = uint64_t{info.buffer_size} + info.period_size;
+    const auto budget = std::chrono::nanoseconds((frames * 1000000000 + info.sample_rate - 1) / info.sample_rate);
+    if (std::max(block_start, std::chrono::steady_clock::now()) + budget >= live->expires)
+      return LiveResult::Expired;
+    return LiveResult::Pending;
+  };
 
   if (switch_phase_ == SwitchPhase::Idle)
   {
-    const uint64_t request = switch_request_seq_.load(std::memory_order_acquire);
     if (request == switch_seen_seq_ || request == 0)
       return;
     switch_seen_seq_ = request;
+    if (const auto reason = eligibility(); reason != LiveResult::Pending)
+    {
+      withdraw(reason);
+      return;
+    }
 
     const uint64_t content = switch_request_content_.load(std::memory_order_acquire);
     const int target = document_with_content(content);
@@ -5888,11 +7494,7 @@ void Daemon::switch_begin() noexcept
       // Not warm any more: the client cooled it, warmed something else over it, or it is already the
       // document being heard. Withdrawn and reported rather than served -- the control thread knows
       // what to do next (it falls back to a cold load).
-      take_request_.store(-1, std::memory_order_release);
-      switches_withdrawn_.fetch_add(1, std::memory_order_relaxed);
-      switch_last_doc_.store(-1, std::memory_order_relaxed);
-      switch_done_seq_.store(request, std::memory_order_release);
-      switch_request_content_.store(0, std::memory_order_relaxed);
+      withdraw(LiveResult::TargetUnavailable);
       return;
     }
 
@@ -5923,6 +7525,11 @@ void Daemon::switch_begin() noexcept
 
   if (switch_phase_ == SwitchPhase::AwaitingRelease)
   {
+    if (const auto reason = eligibility(); reason != LiveResult::Pending)
+    {
+      withdraw(reason);
+      return;
+    }
     DocRuntime& incoming = docs_[switch_incoming_];
     if (!claim_document(incoming.owner, DocOwner::Device))
     {
@@ -5941,17 +7548,20 @@ void Daemon::switch_begin() noexcept
         switch_request_content_.load(std::memory_order_acquire))
     {
       release_document(incoming.owner);
-      wake_warm_thread(); // it is free again: whatever was warmed there is warm again
-      take_request_.store(-1, std::memory_order_release);
-      switches_withdrawn_.fetch_add(1, std::memory_order_relaxed);
-      switch_phase_ = SwitchPhase::Idle;
-      switch_incoming_ = -1;
-      switch_outgoing_ = -1;
-      docs_[switch_outgoing_ >= 0 ? switch_outgoing_ : active_doc_.load(std::memory_order_relaxed)]
-        .publish_wanted.store(false, std::memory_order_release);
-      switch_done_seq_.store(switch_seen_seq_, std::memory_order_release);
-      switch_request_content_.store(0, std::memory_order_relaxed);
+      withdraw(LiveResult::TargetUnavailable);
       return;
+    }
+    if (live)
+    {
+      LiveClaim expected = LiveClaim::Pending;
+      if (!live->claim.compare_exchange_strong(expected, LiveClaim::Applying, std::memory_order_relaxed))
+      {
+        release_document(incoming.owner);
+        withdraw(LiveResult::Superseded);
+        return;
+      }
+      live_load_.store(live->load + 1, std::memory_order_release);
+      timed_switch_adopted_seq_.store(request, std::memory_order_release);
     }
 
     DocRuntime& outgoing = docs_[switch_outgoing_];
@@ -5982,6 +7592,7 @@ void Daemon::switch_begin() noexcept
                                               fade));
       recorder_busy_.store(false);
     }
+    finish_live(LiveResult::Applied);
     return;
   }
 }
@@ -6057,8 +7668,8 @@ void Daemon::switch_mix(int frames) noexcept
     switch_phase_ = SwitchPhase::Idle;
     switch_incoming_ = -1;
     switch_outgoing_ = -1;
-    switch_done_seq_.store(request, std::memory_order_release);
     switch_request_content_.store(0, std::memory_order_relaxed);
+    switch_done_seq_.store(request, std::memory_order_release);
   }
 }
 
@@ -6691,6 +8302,9 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
   // two-step publish's report is folded in from the catch-up thread's counters. It is what makes a
   // `lite_first` publish finish even when nobody is polling -- and what makes `engine.status` describe
   // the Lite while the Full is still being compiled (D6).
+  publish_live_outcomes();
+  service_live_document();
+  publish_live_output();
   service_async_full();
   service_catch_up_report();
   clear_lite_first_when_adopted();
@@ -6860,8 +8474,86 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     tag = doc["tag"].get<std::string>();
   }
   const nlohmann::json origin = origin_of(session, tag);
-  const bool changes_document =
+  const bool legacy_document_method =
     method == "rig.load" || method == "rig.apply" || method == "rig.switch" || method == "rig.patch";
+  const bool effect_toggle = method == "rig.effect_toggle";
+  const bool rename = method == "rig.rename";
+  const bool changes_document = legacy_document_method || effect_toggle || rename;
+  if (config_.require_guarded_rig_writes && legacy_document_method && !doc.contains("live"))
+    return error_response(id, "unsupported", "this engine requires a guarded live rig write");
+  const auto recall = doc.find("edit_recall");
+  const bool activation = method == "rig.load" || method == "rig.switch" ||
+                          (method == "rig.apply" && doc.contains("activate") && doc["activate"] == true);
+  if (config_.require_guarded_rig_writes && config_.retain_edit_outcomes && activation && recall == doc.end())
+    return error_response(id, "unsupported", "select this preset through the local preset service");
+  if (recall != doc.end())
+  {
+    if (session.peer != PeerKind::Local && !session.loopback)
+      return error_response(id, "forbidden", "guarded preset recall requires a local control connection");
+    if (!config_.retain_edit_outcomes)
+      return error_response(id, "unavailable", "retention of applied edit outcomes is disabled");
+    const bool working = method == "rig.apply" && doc.contains("activate") && doc["activate"] == true;
+    if (!recall->is_object() || (!working && method != "rig.load" && method != "rig.switch"))
+      return error_response(id, "bad_request", "edit_recall requires a preset activation");
+    if (!recall->contains("engine_run_id") || (*recall)["engine_run_id"] != engine_run_id_)
+      return error_response(id, "stale_run", "the recall belongs to a different engine run");
+    const auto short_string = [&](const char* key) {
+      const auto found = recall->find(key);
+      return found != recall->end() && found->is_string() &&
+             !found->get_ref<const std::string&>().empty() && found->get_ref<const std::string&>().size() <= 128;
+    };
+    if (!short_string("identity_key"))
+      return error_response(id, "bad_request", "edit_recall needs the preset identity metadata key");
+    const bool has_scope = recall->contains("working_scope");
+    const bool has_through = recall->contains("through");
+    if (has_scope != has_through || (has_scope && (!working || !short_string("working_scope") ||
+        !(*recall)["through"].is_number_unsigned() || (*recall)["through"] > edit_feed_cursor_)))
+      return error_response(id, "bad_request", "edit_recall needs a valid working scope and covered position");
+  }
+  // Read the file once so the guard and the publication refer to the very same candidate.
+  const auto check_file_recall = [&](const std::string& path, graph::Document& candidate) -> std::string {
+    if (recall == doc.end())
+      return {};
+    std::string error;
+    if (!graph::load_document_json(path, candidate, error))
+      return error_response(id, "compile_failed", error);
+    if (!recall_covers_edits(candidate, *recall))
+      return error_response(id, "edit_recovery_pending", "the preset is catching up with applied edits");
+    return {};
+  };
+  const bool live_patch = method == "rig.patch" && doc.contains("live");
+  const bool live_apply = method == "rig.apply" && doc.contains("live");
+  const bool live_file_selection = (method == "rig.load" || method == "rig.switch") && doc.contains("live");
+  if ((live_patch || live_apply || live_file_selection || effect_toggle || method == "engine.mute" ||
+       method == "engine.panic" || method == "engine.tuner") && doc.contains("live") &&
+      doc["live"].is_object() && doc["live"].contains("request") &&
+      doc["live"]["request"].is_number_unsigned())
+  {
+    const auto request_seq = doc["live"]["request"].get<uint64_t>();
+    if (request_seq != 0 && request_seq <= session.last_live_request)
+    {
+      const auto result = live_outcome(session.id, request_seq);
+      return result.is_null() ? error_response(id, "outcome_unknown", "the request result is unavailable")
+                              : ok_response(id, result);
+    }
+  }
+  const bool scoped_change = changes_document && doc.contains("if_load");
+  const bool outgoing_physical = live_document_ && live_document_->selection && live_patch &&
+    doc["live"].is_object() && doc["live"].contains("physical") && doc["live"]["physical"] == true;
+  const auto switching = switch_request_seq_.load(std::memory_order_acquire);
+  const bool timed_incoming = live_patch && switching == timed_switch_adopted_seq_.load(std::memory_order_acquire);
+  if (scoped_change && !outgoing_physical && !timed_incoming &&
+      switching != switch_done_seq_.load(std::memory_order_acquire))
+    return error_response(id, "busy", "the warm switch is still in progress");
+  if ((!live_document_ || !live_document_->warm_target) && warm_enabled() && sync_warm_switch())
+    note_replaced("switch", std::string(), origin_of(Session{}, std::string()), 0);
+  if (scoped_change)
+  {
+    if (!doc["if_load"].is_string())
+      return error_response(id, "bad_request", "'if_load' must be a load ID");
+    if (doc["if_load"] != load_id_)
+      return error_response(id, "stale_load", "the target rig load is no longer current");
+  }
   if (changes_document && doc.contains("if_seq"))
   {
     if (!doc["if_seq"].is_number_unsigned() && !doc["if_seq"].is_number_integer())
@@ -6871,6 +8563,100 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       return error_response(id, "conflict",
                             "the document has moved on: it is at seq " + std::to_string(doc_seq_) +
                               ", and this request was made against " + std::to_string(expected));
+  }
+  if (method == "rig.live.permit")
+    return live_permit(id, doc, session);
+  if (method == "rig.live.outcomes")
+    return live_outcomes(id, doc);
+  if (method == "rig.live.cancel_selection")
+  {
+    if (session.peer != PeerKind::Local && !session.loopback)
+      return error_response(id, "forbidden", "selection cancellation requires a local control connection");
+    if (!doc.contains("engine_run_id") || doc["engine_run_id"] != engine_run_id_)
+      return error_response(id, "stale_run", "the selection belongs to a different engine run");
+    if (!doc.contains("connection") || !doc["connection"].is_number_unsigned() ||
+        !doc.contains("request") || !doc["request"].is_number_unsigned())
+      return error_response(id, "bad_request", "cancellation needs the original connection and request");
+    if (live_document_ && !live_document_->finished && live_document_->selection &&
+        live_document_->reply["connection"] == doc["connection"] &&
+        live_document_->reply["request"] == doc["request"])
+    {
+      auto pending = LiveClaim::Pending;
+      if (live_document_->claim.compare_exchange_strong(pending, LiveClaim::Superseded,
+                                                         std::memory_order_relaxed) || pending == LiveClaim::Superseded)
+        return ok_response(id, {{"status", "superseded"}});
+      return error_response(id, "selection_committed", "the renderer has already claimed the selection");
+    }
+    const auto result = live_outcome(doc["connection"].get<uint64_t>(), doc["request"].get<uint64_t>());
+    if (result.is_null() || result.value("operation", std::string{}) != "selection")
+      return error_response(id, "outcome_unknown", "the selection outcome is unavailable");
+    return ok_response(id, result);
+  }
+  if (method == "rig.edit.read" || method == "rig.edit.ack" || method == "rig.edit.bind")
+    return edit_feed(id, method, doc, session);
+  if (live_document_ && live_document_->handed_off &&
+      ((changes_document && !live_patch) || method == "rig.warm" || method == "rig.cool"))
+    return error_response(id, "busy", "a live document is awaiting its renderer outcome");
+  if ((method == "rig.apply" || (method == "rig.patch" && !live_patch)) && !live_pending_.empty())
+    return error_response(id, "busy", "live parameter handoffs are awaiting an outcome");
+
+  const auto select_file = [&](const std::string& path, graph::Document& candidate, bool prefer_warm,
+                               bool fallback, bool lite_first) {
+    std::string error;
+    if (recall == doc.end() && !graph::load_document_json(path, candidate, error))
+      return error_response(id, "compile_failed", error);
+    LiveSelection selection{path, recall != doc.end() ? *recall : nlohmann::json{}, prefer_warm, fallback, lite_first};
+    return queue_live_document(id, doc, session, candidate, origin, false, std::move(selection));
+  };
+
+  if (effect_toggle || rename)
+  {
+    if (session.peer != PeerKind::Local && !session.loopback)
+      return error_response(id, "forbidden", "this operation requires a local control connection");
+    if (!scoped_change || !doc.contains("if_seq") || current_document_.chains.empty())
+      return error_response(id, "bad_request", "read the playing load and revision before making the change");
+    if (effect_toggle)
+    {
+      if (!doc.contains("live") || !doc["live"].is_object() || !doc["live"].contains("deadline_ns") ||
+          !doc.contains("element") || !doc["element"].is_string() || doc["element"] == "")
+        return error_response(id, "bad_request", "a physical toggle requires a target element and a live deadline");
+      graph::Document candidate = current_document_;
+      const auto& element = doc["element"].get_ref<const std::string&>();
+      std::vector<graph::NodeSpec*> targets;
+      for (auto& chain : candidate.chains)
+        for (auto& node : chain.graph.nodes)
+          if (node.element == element)
+            targets.push_back(&node);
+      if (targets.empty())
+        return error_response(id, "unknown_element", "the playing rig has no such block");
+      const bool bypass = !std::all_of(targets.begin(), targets.end(), [](const auto* node) { return node->bypass; });
+      for (auto* node : targets)
+        node->bypass = bypass;
+      return queue_live_document(id, doc, session, candidate, origin, true, std::nullopt, true);
+    }
+
+    if (!doc.contains("name") || !doc["name"].is_string())
+      return error_response(id, "bad_request", "a rename requires a name");
+    const auto& name = doc["name"].get_ref<const std::string&>();
+    if (name.empty() || name.size() > 1024 || name.front() == '.' || name.find_first_of("/\\") != std::string::npos ||
+        std::any_of(name.begin(), name.end(), [](unsigned char ch) { return ch < 32 || ch == 127; }))
+      return error_response(id, "bad_request", "the name must be a single nonempty path component");
+    if (live_document_ || !live_pending_.empty())
+      return error_response(id, "busy", "another live change is awaiting its outcome");
+    if (name != current_name_)
+    {
+      // The stored preset has already been renamed by the service. Keep the render plan, load,
+      // physical authority and retained history binding when projecting this name onto playback.
+      const std::filesystem::path current_path(current_rig_);
+      if (current_path.filename() == current_name_ + ".json")
+        current_rig_ = (current_path.parent_path() / (name + ".json")).string();
+      current_name_ = name;
+      current_document_.name = name;
+      current_resolved_.name = name;
+      ++doc_seq_;
+      emit_replacement("rename", origin, session.id);
+    }
+    return ok_response(id, {{"name", name}, {"seq", doc_seq_}, {"generation", generation_}, {"load_id", load_id_}});
   }
 
   // --- engine.hello: authenticate, then negotiate the protocol version -----
@@ -6915,7 +8701,7 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     body["protocol"] = kProtocolVersion;
     body["role"] = "namchaind";
     body["version"] = NAMCHAIN_VERSION_STRING;
-    body["features"] = protocol_features(config_.levels);
+    body["features"] = protocol_features(config_);
     // Which transport answered, and whether this session is authenticated. On the local transport the
     // second is always true (filesystem permissions decided it); on TCP it becomes true here and
     // nowhere else, which is what makes a client able to tell "wrong token" from "wrong method".
@@ -6941,6 +8727,7 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
                                                  "name, version, instance");
     }
     body["connection"] = session.id;
+    body["engine_run_id"] = engine_run_id_;
     return ok_response(id, body);
   }
 
@@ -6963,14 +8750,14 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       if (doc.contains("events"))
       {
         if (!doc["events"].is_array())
-          return error_response(id, "bad_request", "'events' is an array of rig, params, state, assets");
+          return error_response(id, "bad_request", "'events' is an array of rig, params, state, assets or outcomes");
         kinds.clear();
         for (const nlohmann::json& kind : doc["events"])
         {
           const std::string name = kind.is_string() ? kind.get<std::string>() : std::string();
-          if (name != "rig" && name != "params" && name != "state" && name != "assets")
+          if (name != "rig" && name != "params" && name != "state" && name != "assets" && name != "outcomes")
             return error_response(id, "bad_request", "unknown event kind " + kind.dump() +
-                                                       "; the kinds are rig, params, state, assets");
+                                                       "; the kinds are rig, params, state, assets, outcomes");
           kinds.push_back(name);
         }
       }
@@ -6980,6 +8767,7 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
         subscription.params = subscription.params || kind == "params";
         subscription.state = subscription.state || kind == "state";
         subscription.assets = subscription.assets || kind == "assets";
+        subscription.outcomes = subscription.outcomes || kind == "outcomes";
       }
       for (const char* flag : {"echo", "documents"})
       {
@@ -7013,7 +8801,8 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     for (const auto& [name, on] : {std::pair<const char*, bool>{"rig", subscription.rig},
                                    {"params", subscription.params},
                                    {"state", subscription.state},
-                                   {"assets", subscription.assets}})
+                                   {"assets", subscription.assets},
+                                   {"outcomes", subscription.outcomes}})
     {
       if (on)
         kinds.push_back(name);
@@ -7041,6 +8830,7 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     body["echo"] = subscription.echo;
     body["documents"] = subscription.documents;
     body["seq"] = doc_seq_;
+    body["load_id"] = load_id_;
     return ok_response(id, body);
   }
 
@@ -7077,7 +8867,10 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       if (doc["refresh"].get<bool>())
       {
         assets_.refresh();
-        republish_after_rescan();
+        // A library upload carries no live intent. In guarded mode only a fresh
+        // guarded document change may bring a newly available asset into play.
+        if (!config_.require_guarded_rig_writes)
+          republish_after_rescan();
         note_assets(origin, session.id);
       }
     }
@@ -7147,6 +8940,10 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     status["device_restored"] = device_restored_.load();
     status["render_errors"] = render_errors_.load();
     status["mute"] = mute_.load();
+    if (config_.require_guarded_rig_writes)
+      status["tuner"] = tuner_state();
+    status["output_bypass"] = output_bypass_state();
+    status["effect_hold"] = effect_hold_state();
     status["memory_locked"] = memory_locked_.load();
     status["realtime"] = rt_realtime_.load();
     status["rt_policy"] = rt_policy_.load();
@@ -7329,7 +9126,7 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     status["health"] = health;
     status["issues"] = std::move(issues);
     status["max_chains"] = kMaxChains;
-    status["features"] = protocol_features(config_.levels);
+    status["features"] = protocol_features(config_);
     nlohmann::json body;
     body["status"] = status;
     return ok_response(id, body);
@@ -7524,49 +9321,137 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     return ok_response(id, {{"record", recording_json()}});
   }
 
-  // --- engine.mute / engine.panic ----------------------------------------
-  if (method == "engine.mute")
+  if (method == "engine.output_bypass")
   {
+    const bool hold = doc.contains("hold"), release = doc.contains("release");
+    if (!doc.contains("on") && !doc.contains("toggle") && !hold && !release)
+      return ok_response(id, output_bypass_state());
+    if (session.peer != PeerKind::Local && !session.loopback)
+      return error_response(id, "forbidden", "only a local caller can route the output");
+    const bool toggle = doc.contains("toggle");
+    if (hold || release)
+    {
+      if (session.id == 0)
+        return error_response(id, "unavailable", "an output hold requires a persistent connection");
+      const auto& token = doc[hold ? "hold" : "release"];
+      if ((hold && release) || toggle || doc.contains("on") || !token.is_string() ||
+          token.get_ref<const std::string&>().empty() || token.get_ref<const std::string&>().size() > 128)
+        return error_response(id, "bad_request", "expected one hold or release token");
+      if (release)
+      {
+        if (bypass_hold_connection_ != session.id || bypass_hold_token_ != token.get_ref<const std::string&>())
+          return error_response(id, "stale_hold", "the output hold belongs to another press");
+        if (!release_output_hold())
+          return error_response(id, "busy", "the output route queue is full");
+        return ok_response(id, output_bypass_state());
+      }
+      if (!doc.contains("deadline_ns"))
+        return error_response(id, "bad_request", "a hold requires the press deadline");
+      if (bypass_hold_connection_ != 0)
+        return error_response(id, "busy", "another output hold is awaiting release");
+    }
+    else if ((toggle && (doc.contains("on") || doc["toggle"] != true || doc.contains("deadline_ns"))) ||
+             (!toggle && !doc["on"].is_boolean()))
+      return error_response(id, "bad_request", "expected boolean 'on' or a local 'toggle: true'");
+    if (device_state() != DeviceState::Running)
+      return error_response(id, "busy", "the audio device is not running");
+    uint64_t expires = monotonic_raw_ns() + 250000000;
+    if (doc.contains("deadline_ns"))
+    {
+      if (!doc["deadline_ns"].is_number_unsigned() || !doc.contains("engine_run_id") ||
+          !doc.contains("if_revision") || !doc["if_revision"].is_number_unsigned())
+        return error_response(id, "bad_request", "timed bypass requires an engine run and revision");
+      if (doc["engine_run_id"] != engine_run_id_ || (!hold && doc["if_revision"] != bypass_revision_))
+        return error_response(id, "conflict", "the output route revision has moved");
+      expires = doc["deadline_ns"].get<uint64_t>();
+      if (expires <= monotonic_raw_ns())
+        return error_response(id, "expired", "the output route request expired");
+      if (!hold && bypass_commands_.size() >= bypass_commands_.capacity() - 2)
+        return error_response(id, "busy", "the output route queue is full");
+    }
+    // Every admission leaves room for the owner's release, including after a lost connection.
+    if (bypass_commands_.size() >= bypass_commands_.capacity() - 1)
+      return error_response(id, "busy", "the output route queue is full");
+    const auto state = output_bypass_state();
+    const bool base = state["revision"] == state["resolved_revision"] ? state["latched"].get<bool>() : bypass_requested_;
+    const bool on = hold || (toggle ? !base : doc["on"].get<bool>());
+    if (!bypass_commands_.push({bypass_revision_ + 1, expires, on,
+                                hold ? BypassCommand::Kind::Hold : BypassCommand::Kind::Latch}))
+      return error_response(id, "busy", "the output route queue is full");
+    ++bypass_revision_;
+    bypass_requested_ = hold ? base : on;
+    if (hold)
+    {
+      bypass_hold_connection_ = session.id;
+      bypass_hold_token_ = doc["hold"].get<std::string>();
+    }
+    return ok_response(id, output_bypass_state());
+  }
+
+  if (method == "engine.tuner")
+  {
+    if (!config_.require_guarded_rig_writes)
+      return error_response(id, "unsupported", "pedal-owned tuner control requires guarded mode");
+    if (!doc.contains("on") && !doc.contains("muted") && !doc.contains("live"))
+      return ok_response(id, {{"tuner", tuner_state(true)}});
+    if (!doc.contains("on") || !doc["on"].is_boolean() ||
+        !doc.contains("muted") || !doc["muted"].is_boolean() || !doc.contains("live"))
+      return error_response(id, "bad_request", "expected boolean 'on' and 'muted' with a live request and permit");
+    return queue_live_output(id, doc, session, origin, -1, doc["muted"].get<bool>(), false, doc["on"].get<bool>());
+  }
+
+  // --- engine.mute / engine.panic ----------------------------------------
+  if (method == "engine.mute" || method == "engine.panic")
+  {
+    const bool panic = method == "engine.panic";
+    const bool guarded = doc.contains("live");
+    if (!guarded && config_.require_guarded_rig_writes)
+      return error_response(id, "unsupported", "this engine requires a guarded live mute or panic request");
+    if (guarded && panic && (doc.contains("mute") || doc.contains("chain")))
+      return error_response(id, "bad_request", "panic mutes the whole output");
     bool muted = true;
-    if (doc.contains("mute"))
+    if (!panic && doc.contains("mute"))
     {
       if (!doc["mute"].is_boolean())
         return error_response(id, "bad_request", "'mute' must be a boolean");
       muted = doc["mute"].get<bool>();
     }
-    nlohmann::json body;
-    if (doc.contains("chain"))
+    int chain = -1;
+    if (!panic && doc.contains("chain"))
     {
       // Per-chain mute: the chain keeps running and keeps its state warm, and only its contribution
       // to the output bus is dropped (G14). Resolved here, so a chain that does not exist is an error
       // rather than a silently ignored mute.
       if (!doc["chain"].is_string())
         return error_response(id, "bad_request", "'chain' must be a string");
-      const int index = find_chain(doc["chain"].get<std::string>());
-      if (index < 0)
+      chain = find_chain(doc["chain"].get<std::string>());
+      if (chain < 0)
         return error_response(id, "unknown_chain", "no chain '" + doc["chain"].get<std::string>() + "'");
-      active_document().chains[static_cast<std::size_t>(index)].mute.store(muted);
-      body["mute"] = muted;
-      body["chain"] = doc["chain"];
-      emit_event("state", {{"event", "engine.mute"}, {"mute", muted}, {"chain", doc["chain"]}, {"origin", origin}},
-                 session.id);
-      return ok_response(id, body);
     }
-    mute_.store(muted);
-    body["mute"] = muted;
-    emit_event("state", {{"event", "engine.mute"}, {"mute", muted}, {"origin", origin}}, session.id);
-    return ok_response(id, body);
-  }
-  if (method == "engine.panic")
-  {
-    // The other route to silence, and the only one that is unconditional. There is no transition
-    // machinery to abort yet (M2), so panic is mute plus a marker in the response.
-    mute_.store(true);
-    nlohmann::json body;
-    body["mute"] = true;
-    body["panic"] = true;
-    emit_event("state", {{"event", "engine.mute"}, {"mute", true}, {"panic", true}, {"origin", origin}},
-               session.id);
+    if (!guarded && doc.contains("if_mute_revision"))
+      return error_response(id, "bad_request", "conditional master mute needs a live request");
+    if (guarded)
+      return queue_live_output(id, doc, session, origin, chain, muted, panic);
+    if (pending_output_change_)
+      return error_response(id, "busy", "another mute request is awaiting confirmation");
+    nlohmann::json body{{"mute", muted}};
+    if (chain >= 0)
+    {
+      active_document().chains[static_cast<std::size_t>(chain)].mute.store(muted);
+      body["chain"] = doc["chain"];
+    }
+    else
+    {
+      mute_.store(muted);
+      ++master_mute_revision_;
+    }
+    if (panic)
+      body["panic"] = true;
+    ++mute_revision_;
+    auto event = body;
+    event["event"] = "engine.mute";
+    event["origin"] = origin;
+    emit_event("state", event, session.id);
     return ok_response(id, body);
   }
 
@@ -7682,6 +9567,9 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     std::string error;
     if (!resolve_rig_name(config_, name, path, error))
       return error_response(id, "rig_not_found", error);
+    graph::Document checked;
+    if (const auto response = check_file_recall(path, checked); !response.empty())
+      return response;
     // P8's two-step publish: with `lite_first` the rig starts playing as soon as its Lite compiles,
     // and the Full is compiled and crossfaded in behind it (publish_lite_first). `steps` is what that
     // did, and is merged into the reply so the client sees the temporary Lite as well as the end state.
@@ -7692,16 +9580,20 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
         return error_response(id, "bad_request", "'lite_first' must be a boolean");
       lite_first = doc["lite_first"].get<bool>();
     }
+    if (live_file_selection)
+      return select_file(path, checked, false, true, lite_first);
     nlohmann::json steps = nlohmann::json::object();
     std::string code = "compile_failed";
     const std::string before = document_identity();
-    if (!load_rig(path, error, &code, /*admit_over_budget=*/false, lite_first, &steps))
+    if (!load_rig(path, error, &code, /*admit_over_budget=*/false, lite_first, &steps,
+                  recall == doc.end() ? nullptr : &checked))
       return error_response(id, code, error);
     note_replaced("load", before, origin, session.id);
     nlohmann::json body;
     body["rig"] = path;
     body["generation"] = generation_;
     body["seq"] = doc_seq_;
+    body["load_id"] = load_id_;
     body["missing_assets"] = missing_json();
     body["slimmed_models"] = slimmed_json();
     body["transitions"] = transitions_json();
@@ -7717,10 +9609,22 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     // through, so a document means the same thing however it arrived.
     if (!doc.contains("document") || !doc["document"].is_object())
       return error_response(id, "bad_request", "rig.apply needs an object 'document'");
+    if (doc.contains("activate") && !doc["activate"].is_boolean())
+      return error_response(id, "bad_request", "'activate' must be a boolean");
+    const bool activate = doc.value("activate", false);
+    if (activate && session.peer != PeerKind::Local && !session.loopback)
+      return error_response(id, "forbidden", "'activate' is available only to local callers");
     graph::Document document;
     std::string error;
     if (!graph::parse_document_json(doc["document"].dump(), document, error))
       return error_response(id, "bad_request", error);
+    if (config_.require_guarded_rig_writes && std::any_of(document.chains.begin(), document.chains.end(), [](const auto& chain) {
+          return std::any_of(chain.graph.nodes.begin(), chain.graph.nodes.end(),
+                             [](const auto& node) { return node.type == "nc.tuner"; });
+        }))
+      return error_response(id, "unsupported", "use the pedal-owned tuner instead of mounting a tuner node");
+    if (recall != doc.end() && !recall_covers_edits(document, *recall))
+      return error_response(id, "edit_recovery_pending", "the preset is catching up with applied edits");
 
     // Relative model/IR paths resolve against the rigs root, which is the same trust boundary a
     // rig.load name lives behind: a socket client may name a rig but may not point the daemon at an
@@ -7737,15 +9641,31 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       }
     }
 
+    if (live_apply)
+    {
+      std::optional<LiveSelection> selection;
+      if (activate)
+        selection = LiveSelection{"", recall != doc.end() ? *recall : nlohmann::json{}};
+      return queue_live_document(id, doc, session, document, origin, false, std::move(selection));
+    }
+
     std::string code = "compile_failed";
     const std::string before = document_identity();
+    const bool activation = activate || current_document_.chains.empty() || current_name_ != document.name;
     if (!publish_document(document, /*path=*/"", "applied", config_.rigs_root, error, &code))
       return error_response(id, code, error);
-    note_replaced("apply", before, origin, session.id);
+    note_replaced(activate ? "load" : "apply", before, origin, session.id, activation);
+    if (recall != doc.end() && recall->contains("working_scope"))
+    {
+      edit_preset_id_ = (*recall)["working_scope"].get<std::string>();
+      edit_preset_graph_revision_ = live_graph_revision_.load(std::memory_order_relaxed);
+      edit_preset_graph_position_ = 0;
+    }
     nlohmann::json body;
     body["name"] = document.name;
     body["generation"] = generation_;
     body["seq"] = doc_seq_;
+    body["load_id"] = load_id_;
     body["missing_assets"] = missing_json();
     body["slimmed_models"] = slimmed_json();
     body["chains"] = document.chains.size();
@@ -7889,6 +9809,11 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     std::string error;
     if (!resolve_rig_name(config_, doc["rig"].get<std::string>(), path, error))
       return error_response(id, "rig_not_found", error);
+    graph::Document checked;
+    const bool check_candidate = recall != doc.end() && (warm_enabled() || live_file_selection);
+    if (const auto response = check_candidate ? check_file_recall(path, checked) : std::string{};
+        !response.empty())
+      return response;
     bool fallback = true;
     if (doc.contains("fallback"))
     {
@@ -7923,16 +9848,19 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
                                                trigger_ns));
       }
     }
+    if (live_file_selection)
+      return select_file(path, checked, true, fallback, lite_first);
     nlohmann::json body;
     // An object rather than null, because it is merged into the reply: a warm switch fills nothing in
     // and must not make that an error.
     nlohmann::json steps = nlohmann::json::object();
     std::string code = "compile_failed";
     const std::string before = document_identity();
-    if (!switch_to(path, fallback, error, &code, body, lite_first, &steps))
+    if (!switch_to(path, fallback, error, &code, body, lite_first, &steps, check_candidate ? &checked : nullptr))
       return error_response(id, code, error);
     note_replaced("switch", before, origin, session.id);
     body["seq"] = doc_seq_;
+    body["load_id"] = load_id_;
     if (lite_first)
       body.update(steps);
     body["missing_assets"] = missing_json();
@@ -7942,11 +9870,37 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
   }
   if (method == "rig.get")
   {
+    if (doc.contains("checkpoint") && !doc["checkpoint"].is_boolean())
+      return error_response(id, "bad_request", "'checkpoint' must be a boolean");
+    const bool checkpoint = doc.value("checkpoint", false);
+    if (checkpoint &&
+        (current_document_.chains.empty() ||
+         (live_document_ && live_document_->handed_off) ||
+         commands_applied_.load(std::memory_order_acquire) != commands_.produced() ||
+         switch_request_seq_.load(std::memory_order_acquire) != switch_done_seq_.load(std::memory_order_acquire) ||
+         active_document().transition_active.load(std::memory_order_acquire)))
+      return error_response(id, "busy", "the current playback document is still changing");
     nlohmann::json body;
+    body["outcome_cursor"] = live_cursor_;
+    if (config_.retain_edit_outcomes && (session.peer == PeerKind::Local || session.loopback))
+    {
+      const auto graph_revision = live_graph_revision_.load(std::memory_order_relaxed);
+      body["edit_feed"] = {{"engine_run_id", engine_run_id_}, {"graph_revision", graph_revision},
+                           {"head", edit_feed_cursor_}, {"acknowledged", edit_feed_ack_}};
+      if (edit_preset_graph_revision_ == graph_revision && !edit_preset_id_.empty())
+        body["edit_feed"]["preset_id"] = edit_preset_id_;
+      for (auto it = edit_feed_.rbegin(); it != edit_feed_.rend(); ++it)
+        if (it->record["load_id"] == load_id_)
+        {
+          body["edit_feed"]["load_position"] = it->record["position"];
+          break;
+        }
+    }
     body["rig"] = current_rig_;
     body["source"] = current_source_;
     body["generation"] = generation_;
     body["seq"] = doc_seq_;
+    body["load_id"] = load_id_;
     body["missing_assets"] = missing_json();
     body["slimmed_models"] = slimmed_json();
     body["loaded"] = current_document_.chains.empty() ? false : true;
@@ -7955,6 +9909,8 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       // The engine's own parse of what it is running, so a client can see the ids it minted and the
       // element/role of every node. A diagnostic, not a document store (§1.1).
       body["document"] = nlohmann::json::parse(graph::document_to_json(current_document_));
+      if (checkpoint)
+        return ok_response(id, body);
       // And the lowered view: the primitives each macro became, with the engine-minted ids, which is
       // the only place to see what a document actually runs (§1.5). Two views of one thing: the
       // document as the client wrote it, and the graph the render thread executes.
@@ -7975,6 +9931,8 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     }
     return ok_response(id, body);
   }
+  if (method == "rig.effect_hold")
+    return handle_effect_hold(id, doc, session);
   if (method == "rig.state")
   {
     // What the running nodes have *derived* from their parameters: a decoder's mode, a filter's own
@@ -8045,11 +10003,21 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
   {
     if (!doc.contains("ops") || !doc["ops"].is_array())
       return error_response(id, "bad_request", "rig.patch needs an 'ops' array");
+    if (live_patch && (doc["ops"].empty() || doc["ops"].size() > live_batch_size))
+      return error_response(id, "bad_request", "a live batch needs one to sixteen parameter values");
+    const auto document_mode = live_patch && doc["live"].is_object() && doc["live"].contains("document");
+    if (document_mode && doc["live"]["document"] != true)
+      return error_response(id, "bad_request", "'live.document' must be true");
     if (current_document_.chains.empty() || published_slots_.empty())
       return error_response(id, "patch_rejected", "no plan is loaded; rig.load first");
 
-    // Which chain this patch is against. With one chain it is obvious; with several it must be said,
-    // because guessing would edit an arbitrary one of them (docs/ui-integration-plan.md §1.3).
+    const bool named_members = std::any_of(doc["ops"].begin(), doc["ops"].end(), [](const auto& op) {
+      return op.contains("chain");
+    });
+    if (named_members && (!live_patch || document_mode || doc.contains("chain")))
+      return error_response(id, "bad_request", "per-op chains require a live numeric batch without a top-level chain");
+
+    // The single-chain form can infer its chain only on a one-chain rig.
     std::size_t chain_index = 0;
     if (doc.contains("chain"))
     {
@@ -8060,15 +10028,14 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
         return error_response(id, "unknown_chain", "no chain '" + doc["chain"].get<std::string>() + "'");
       chain_index = static_cast<std::size_t>(found);
     }
-    else if (current_document_.chains.size() > 1)
+    else if (!named_members && current_document_.chains.size() > 1)
     {
       return error_response(id, "unknown_chain",
                             "this rig has " + std::to_string(current_document_.chains.size()) +
                               " chains; rig.patch needs a 'chain'");
     }
     const std::string chain_id = current_document_.chains[chain_index].id;
-    const PlanSlot* target = published_slots_[chain_index];
-    if (target == nullptr || target->plan == nullptr)
+    if (!named_members && (published_slots_[chain_index] == nullptr || !published_slots_[chain_index]->plan))
       return error_response(id, "patch_rejected", "no plan is loaded; rig.load first");
 
     // The same rule as rig.apply, checked on the ops rather than on the patched document: a network
@@ -8094,19 +10061,27 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     // of view -- a knob drag is a stream of single-op patches, but a batch is a batch -- and leaving
     // half of one applied because the fourth op turned out to be structural is the kind of state that
     // is nobody's intent and everybody's bug report.
-    EditContext context;
-    context.slot = target;
-    context.chain = &current_document_.chains[chain_index];
-    context.chain_index = chain_index;
-
-    bool smooth = true;
+    bool smooth = !document_mode;
     std::vector<ResolvedEdit> edits;
     for (std::size_t i = 0; smooth && i < doc["ops"].size(); ++i)
     {
+      const auto& op = doc["ops"][i];
+      std::size_t member_chain = chain_index;
+      if (named_members)
+      {
+        if (!op.contains("chain") || !op["chain"].is_string())
+          return error_response(id, "bad_request", "every op in a per-op batch needs a chain name");
+        const auto& name = op["chain"].get_ref<const std::string&>();
+        const int found = find_chain(name);
+        if (found < 0)
+          return error_response(id, "unknown_chain", "no chain '" + name + "'");
+        member_chain = static_cast<std::size_t>(found);
+      }
+      const EditContext context{published_slots_[member_chain], &current_document_.chains[member_chain], member_chain};
       ResolvedEdit edit;
       bool structural = false;
       std::string reason;
-      if (resolve_smooth_edit(context, doc["ops"][i], edit, structural, reason))
+      if (resolve_smooth_edit(context, op, edit, structural, reason))
       {
         edits.push_back(std::move(edit));
         continue;
@@ -8116,17 +10091,49 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       smooth = false;
     }
 
+    if (live_patch && !document_mode)
+    {
+      if (!smooth)
+        return error_response(id, "unsupported_live_edit", "a live batch must contain only smooth parameter edits");
+      std::vector<PlanCommand> commands;
+      auto changes = nlohmann::json::array();
+      for (std::size_t i = 0; i < edits.size(); ++i)
+      {
+        const auto& edit = edits[i];
+        if (edit.document_node.empty() || edit.is_text || edit.commands.empty())
+          return error_response(id, "unsupported_live_edit", "each value must target a numeric document parameter");
+        if (commands.size() + edit.commands.size() > live_batch_size)
+          return error_response(id, "unsupported_live_edit", "a live batch can dispatch at most sixteen parameters");
+        const auto& op = doc["ops"][i];
+        auto address = nlohmann::json::object();
+        for (const char* key : {"node", "element", "role", "id"})
+          if (op.contains(key))
+            address[key] = op[key];
+        const auto& first = edit.commands.front();
+        nlohmann::json change{{"chain", current_document_.chains[first.chain].id},
+                              {"node", edit.document_node}, {"node_type", edit.document_type},
+                              {"param", edit.document_param}, {"value", edit.value}, {"origin", origin},
+                              {"address", std::move(address)}};
+        if (edit.commands.size() == 1 && graph::find_macro_type(edit.document_type) == nullptr)
+        {
+          const char* peer;
+          first.slot->plan->param_authority(first.node, first.param, peer);
+          if (peer)
+            change["remove_param"] = peer;
+        }
+        changes.push_back(std::move(change));
+        commands.insert(commands.end(), edit.commands.begin(), edit.commands.end());
+      }
+      return queue_live_edit(id, doc, session, commands, std::move(changes));
+    }
+
     if (smooth)
     {
+      std::vector<PlanCommand> batch;
       for (const ResolvedEdit& edit : edits)
-      {
-        for (const PlanCommand& command : edit.commands)
-        {
-          if (!commands_.push(command))
-            return error_response(id, "patch_rejected",
-                                  "the command ring is full; the render thread is not consuming edits");
-        }
-      }
+        batch.insert(batch.end(), edit.commands.begin(), edit.commands.end());
+      if (!commands_.push_batch(batch))
+        return error_response(id, "patch_rejected", "the command ring has no room for the complete patch");
       // The document follows what is playing. Without this, `rig.get` would report the values the
       // document arrived with rather than the ones the user has been turning, and the next structural
       // edit -- which is built from this document -- would silently revert every ramped parameter
@@ -8159,6 +10166,8 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
       // One change to the document, whatever the batch held, and each value to whoever follows them:
       // named by the document node it landed on, so a macro addressed by element reports its node.
       ++doc_seq_;
+      std::vector<std::pair<std::string, nlohmann::json>> changes;
+      changes.reserve(edits.size());
       for (std::size_t i = 0; i < edits.size(); ++i)
       {
         const ResolvedEdit& edit = edits[i];
@@ -8177,12 +10186,15 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
         value["address"] = address;
         value["origin"] = origin;
         value["seq"] = doc_seq_;
-        emit_param(value, chain_id + "\n" + address.dump() + "\n" + op["param"].get<std::string>(), session.id);
+        changes.emplace_back(chain_id + "\n" + address.dump() + "\n" + op["param"].get<std::string>(),
+                             std::move(value));
       }
+      emit_params(changes, session.id);
 
       nlohmann::json body;
       body["kind"] = "smooth";
       body["seq"] = doc_seq_;
+      body["load_id"] = load_id_;
       body["applied"] = edits.size();
       body["chain"] = chain_id;
       body["generation"] = generation_;
@@ -8201,6 +10213,12 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     std::string error;
     if (!graph::apply_patch(patched.chains[chain_index].graph, doc["ops"].dump(), patch_context, error))
       return error_response(id, "patch_rejected", error);
+    if (config_.require_guarded_rig_writes &&
+        std::any_of(patched.chains[chain_index].graph.nodes.begin(), patched.chains[chain_index].graph.nodes.end(),
+                    [](const auto& node) { return node.type == "nc.tuner"; }))
+      return error_response(id, "unsupported", "use the pedal-owned tuner instead of mounting a tuner node");
+    if (document_mode)
+      return queue_live_document(id, doc, session, patched, origin, true);
     std::string code = "compile_failed";
     const std::string before = document_identity();
     if (!publish_document(patched, current_rig_, current_source_, current_base_dir_, error, &code))
@@ -8208,9 +10226,12 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     if (before != document_identity())
     {
       ++doc_seq_;
+      live_graph_revision_.fetch_add(1, std::memory_order_release);
+      live_controls_.clear();
       nlohmann::json frame;
       frame["event"] = "rig.patched";
       frame["seq"] = doc_seq_;
+      frame["load_id"] = load_id_;
       frame["generation"] = generation_;
       frame["chain"] = chain_id;
       frame["ops"] = doc["ops"];
@@ -8223,6 +10244,7 @@ std::string Daemon::handle_request(const std::string& request, Session& session)
     nlohmann::json body;
     body["kind"] = "structural";
     body["seq"] = doc_seq_;
+    body["load_id"] = load_id_;
     body["applied"] = static_cast<unsigned>(doc["ops"].size());
     body["chain"] = chain_id;
     body["generation"] = generation_;
@@ -8265,7 +10287,9 @@ int Daemon::run()
     }
 
     // A value waiting to be coalesced may be due before the reclamation window ends.
-    const int timeout = subscription_timeout(std::max(1, config_.reclamation_timeout_ms));
+    const int heartbeat = std::max(1, config_.reclamation_timeout_ms);
+    const bool live_preparing = live_document_ && !live_document_->finished;
+    const int timeout = subscription_timeout(live_preparing ? std::min(heartbeat, 2) : heartbeat);
     const int ready = ::poll(fds.data(), fds.size(), timeout);
     if (ready < 0)
     {
@@ -8293,6 +10317,8 @@ int Daemon::run()
           assets_.refresh();
           const nlohmann::json engine_origin = origin_of(Session{}, std::string());
           note_assets(engine_origin, 0);
+          if (config_.require_guarded_rig_writes)
+            continue; // a housekeeping refresh cannot implicitly select the startup preset
           std::string path;
           std::string error;
           const std::string before = document_identity();
@@ -8370,7 +10396,10 @@ int Daemon::run()
     // thread's view of "the running document" catches up with it. Cheap when nothing moved. One caught
     // here is one no request is waiting for -- the switch completed after its request gave up -- so
     // the engine is its origin.
-    if (sync_warm_switch())
+    publish_live_outcomes();
+    service_live_document();
+    publish_live_output();
+    if ((!live_document_ || !live_document_->warm_target) && sync_warm_switch())
       note_replaced("switch", std::string(), origin_of(Session{}, std::string()), 0);
 
     // P8's Full, on its way in without this thread having compiled it: install it when the catch-up

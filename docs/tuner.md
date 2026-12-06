@@ -1,14 +1,35 @@
 # The tuner: `nc.tuner`
 
-**Status:** built — the node, its reading (`rig.state`), and the ephemeral-node contract the two front
-ends follow. rigpa's main view is `../rigpa/docs/tuner.md`; ljoss's panel is in its
-`docs/ARCHITECTURE.md`.
+## Pedal-owned tuner
 
-A pedal tuner is not an effect. It hears the instrument and takes it out of the signal path: the
-amplifier is silent while the player tunes, and the reading is the only thing on screen. `nc.tuner`
-is that, as an engine node — and unlike every other node, it is **not a block**. No palette offers
-it, no ribbon draws it, no rig file contains it. It is a UI element's node, mounted by a client while
-its tuner is visible and removed afterwards.
+With `require_guarded_rig_writes` enabled, the engine advertises `pedal_tuner`. The detector
+reads the first capture channel. `engine.tuner` with no fields returns the confirmed
+`on`, `muted`, engine run, and tuner revision, with a `reading` while the tuner is active.
+To change it, send both booleans with `live: {request, permit}` from this connection.
+Use `rig.live.outcomes` to confirm adoption at the output block. An intervening tuner
+command invalidates the earlier permit for tuner writes. The local input service can
+also provide the trigger deadline on the engine host's monotonic clock.
+
+With `tuner_revision_guard`, send the confirmed tuner `revision` as `if_tuner_revision`.
+The engine checks it independently of the rig permit. An old mute switch press can then
+fail with `conflict` after a physical dismissal, even if the app has a current rig permit.
+
+Tuner mute gates the device output while the detector stays attached to capture. It
+preserves the selected preset, output bypass latch, master mute and undo state. The
+engine broadcasts the confirmed tuner mode on the state stream. Closing a client or
+selecting another preset leaves the pedal's tuner in its current state. A footswitch
+can dismiss it locally. The tuner starts off after an engine restart.
+
+With `tuner_dismiss_open`, a panel can send `on: false` and `live: {request, permit, dismiss}`
+while its earlier opening is unresolved. `dismiss` identifies that opening on the same
+connection and `permit` is its original permit. The engine cancels an unclaimed open, or
+queues a close if it already adopted that open and the tuner revision is still current.
+The original deadline also bounds dismissal. A newer tuner command supersedes this scope.
+
+## Compatibility node
+
+In compatibility mode, clients mount `nc.tuner` while their tuner panel is visible and
+read it through `rig.state`. The node stays outside the palette and preset storage.
 
 ## The core, and where it comes from
 

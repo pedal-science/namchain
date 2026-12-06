@@ -1,5 +1,8 @@
 #pragma once
 
+#include <memory>
+#include <string>
+
 // nc.tuner: squatch-dsp's tuner as an engine node.
 //
 // The core is vendored in third_party/squatch-tuner (MIT, 2026 Squatch Stack) and compiled into
@@ -25,5 +28,21 @@ namespace render
 struct NodeType;
 /// The node type, registered in `src/nodes/builtin.cpp`.
 extern const NodeType kTuner;
+
+/// Device input analysis with the same detector and report format as the graph node.
+class TunerInput
+{
+public:
+  TunerInput();
+  ~TunerInput();
+  void configure(unsigned sample_rate);
+  void reset() noexcept;
+  void process(const float* input, int frames) noexcept;
+  std::string describe() const;
+
+private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
 } // namespace render
 } // namespace namchain

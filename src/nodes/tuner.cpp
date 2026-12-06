@@ -225,6 +225,16 @@ double number_param(const graph::NodeSpec& spec, const std::string& name, double
   return it == spec.params.end() ? fallback : it->second;
 }
 
+void configure_detector(TunerState& state, double sample_rate)
+{
+  squatch::tuner::TunerConfig config;
+  config.sampleRate = static_cast<float>(sample_rate);
+  config.a4 = kA4;
+  config.minHz = kMinHz;
+  config.maxHz = kMaxHz;
+  state.tuner.configure(config);
+}
+
 void* create_tuner(const graph::NodeSpec& spec, const CompileOptions& options, std::string& error)
 {
   if (!(options.sample_rate > 0.0))
@@ -233,14 +243,9 @@ void* create_tuner(const graph::NodeSpec& spec, const CompileOptions& options, s
     return nullptr;
   }
   auto state = std::make_unique<TunerState>();
-  squatch::tuner::TunerConfig config;
-  config.sampleRate = static_cast<float>(options.sample_rate);
-  config.a4 = kA4;
-  config.minHz = kMinHz;
-  config.maxHz = kMaxHz;
   // configure() is where the core builds its tables and its decimation filter; it is not real-time
   // safe, which is why it happens here, on the control thread, and never again.
-  state->tuner.configure(config);
+  configure_detector(*state, options.sample_rate);
   state->mute_ramp_samples =
     std::max(1, static_cast<int>(std::lround(kMuteRampSeconds * options.sample_rate)));
   // A document may mount the node already open — `"mute": 0` — which is how a client that remembers
@@ -368,6 +373,34 @@ std::string describe_tuner(void* raw)
 }
 
 } // namespace
+
+struct TunerInput::State : TunerState {};
+
+TunerInput::TunerInput() : state_(std::make_unique<State>()) {}
+TunerInput::~TunerInput() = default;
+
+void TunerInput::configure(unsigned sample_rate)
+{
+  configure_detector(*state_, sample_rate);
+  reset();
+}
+
+void TunerInput::reset() noexcept
+{
+  state_->tuner.reset();
+  state_->blocks = 0;
+  publish(*state_);
+}
+
+void TunerInput::process(const float* input, int frames) noexcept
+{
+  process_tuner(state_.get(), &input, nullptr, frames);
+}
+
+std::string TunerInput::describe() const
+{
+  return describe_tuner(state_.get());
+}
 
 // Field order matches NodeType (plan.h). `in_palette = false` is the schema saying a palette should
 // not offer this type: it is a view's node, mounted by a client while its tuner is on screen
